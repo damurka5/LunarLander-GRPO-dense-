@@ -23,7 +23,6 @@ from verl.workers.lunarlander_workers import FUEL_PROXY_COST, LunarLanderPolicy
 
 
 MICRO_PROGRESS_KEYS = (
-    "enter_x_corridor_070",
     "enter_x_corridor_050",
     "enter_x_corridor_035",
 )
@@ -213,6 +212,7 @@ def evaluate_saved_checkpoint(run_dir: Path, selection: CheckpointSelection) -> 
     env_name = rollout_cfg.get("env_name", "LunarLander-v3")
     max_steps = int(rollout_cfg.get("max_steps", 400))
 
+    episode_r_env = []
     episode_r_sub = []
     episode_r_prog = []
     episode_r_micro = []
@@ -231,10 +231,10 @@ def evaluate_saved_checkpoint(run_dir: Path, selection: CheckpointSelection) -> 
     final_abs_vx = []
     final_abs_vy = []
     final_abs_theta = []
-    approach_episodes = 0
     phase_counts = {phase.lower(): 0.0 for phase in PHASE_NAMES.values()}
     phase_episode_counts = {phase.lower(): 0.0 for phase in PHASE_NAMES.values()}
     micro_progress_counts = {name: 0.0 for name in MICRO_PROGRESS_KEYS}
+    approach_episode_count = 0.0
 
     for seed in seeds:
         env = gym.make(env_name)
@@ -242,6 +242,7 @@ def evaluate_saved_checkpoint(run_dir: Path, selection: CheckpointSelection) -> 
         reward_state = LunarLanderRewardState()
         actions: list[int] = []
         phases: list[int] = []
+        ep_r_env = 0.0
         ep_r_sub = 0.0
         ep_r_prog = 0.0
         ep_r_micro = 0.0
@@ -259,7 +260,7 @@ def evaluate_saved_checkpoint(run_dir: Path, selection: CheckpointSelection) -> 
             with torch.no_grad():
                 logits = policy(obs_tensor)
             action = int(torch.argmax(logits, dim=-1).item())
-            next_obs, _env_reward, terminated_flag, truncated_flag, info = env.step(action)
+            next_obs, env_reward, terminated_flag, truncated_flag, info = env.step(action)
             forced_truncated = bool(step == max_steps - 1 and not terminated_flag and not truncated_flag)
             step_terminated = bool(terminated_flag)
             step_truncated = bool(truncated_flag or forced_truncated)
@@ -278,10 +279,12 @@ def evaluate_saved_checkpoint(run_dir: Path, selection: CheckpointSelection) -> 
                 config=reward_config,
                 visited_phases=reward_state.visited_phases,
                 visited_micro_progress=reward_state.visited_micro_progress,
+                env_reward=env_reward,
             )
             actions.append(action)
             phases.append(phase)
             phase_counts[PHASE_NAMES[phase].lower()] += 1.0
+            ep_r_env += reward_dict["r_env"]
             ep_r_sub += reward_dict["r_sub"]
             ep_r_prog += reward_dict["r_prog"]
             ep_r_micro += reward_dict["r_micro"]
@@ -307,11 +310,12 @@ def evaluate_saved_checkpoint(run_dir: Path, selection: CheckpointSelection) -> 
             if phase_id in reward_state.visited_phases:
                 phase_episode_counts[phase_name] += 1.0
         if APPROACH in reward_state.visited_phases:
-            approach_episodes += 1
+            approach_episode_count += 1.0
         for event_name in reward_state.visited_micro_progress:
             micro_progress_counts[event_name] += 1.0
 
         final_obs = np.asarray(obs, dtype=np.float32)
+        episode_r_env.append(ep_r_env)
         episode_r_sub.append(ep_r_sub)
         episode_r_prog.append(ep_r_prog)
         episode_r_micro.append(ep_r_micro)
@@ -331,13 +335,15 @@ def evaluate_saved_checkpoint(run_dir: Path, selection: CheckpointSelection) -> 
         final_abs_vy.append(float(abs(final_obs[3])))
         final_abs_theta.append(float(abs(final_obs[4])))
 
+    weighted_r_env = reward_config.w_env * np.asarray(episode_r_env, dtype=np.float32)
     weighted_r_sub = reward_config.w_sub * np.asarray(episode_r_sub, dtype=np.float32)
     weighted_r_prog = reward_config.w_prog * np.asarray(episode_r_prog, dtype=np.float32)
     weighted_r_micro = reward_config.w_prog * np.asarray(episode_r_micro, dtype=np.float32)
     weighted_r_smooth = reward_config.w_smooth * np.asarray(episode_r_smooth, dtype=np.float32)
     weighted_r_final = reward_config.w_final * np.asarray(episode_r_final, dtype=np.float32)
     contribution_denom = (
-        np.abs(weighted_r_sub)
+        np.abs(weighted_r_env)
+        + np.abs(weighted_r_sub)
         + np.abs(weighted_r_prog)
         + np.abs(weighted_r_micro)
         + np.abs(weighted_r_smooth)
@@ -371,17 +377,20 @@ def evaluate_saved_checkpoint(run_dir: Path, selection: CheckpointSelection) -> 
             "truncated_rate": float(np.mean(truncated_values)) if truncated_values else 0.0,
             "crash_rate": float(np.mean(crash_values)) if crash_values else 0.0,
             "mean_total_reward": float(np.mean(episode_total)) if episode_total else 0.0,
+            "mean_r_env": float(np.mean(episode_r_env)) if episode_r_env else 0.0,
             "mean_r_sub": float(np.mean(episode_r_sub)) if episode_r_sub else 0.0,
             "mean_r_prog": float(np.mean(episode_r_prog)) if episode_r_prog else 0.0,
             "mean_r_micro": float(np.mean(episode_r_micro)) if episode_r_micro else 0.0,
             "mean_r_smooth": float(np.mean(episode_r_smooth)) if episode_r_smooth else 0.0,
             "mean_r_final": float(np.mean(episode_r_final)) if episode_r_final else 0.0,
+            "mean_weighted_r_env": float(np.mean(weighted_r_env)) if weighted_r_env.size else 0.0,
             "mean_weighted_r_sub": float(np.mean(weighted_r_sub)) if weighted_r_sub.size else 0.0,
             "mean_weighted_r_prog": float(np.mean(weighted_r_prog)) if weighted_r_prog.size else 0.0,
             "mean_weighted_r_micro": float(np.mean(weighted_r_micro)) if weighted_r_micro.size else 0.0,
             "mean_weighted_r_smooth": float(np.mean(weighted_r_smooth)) if weighted_r_smooth.size else 0.0,
             "mean_weighted_r_final": float(np.mean(weighted_r_final)) if weighted_r_final.size else 0.0,
             "reward_shares": {
+                "env": _component_share(weighted_r_env, contribution_denom),
                 "subgoal": _component_share(weighted_r_sub, contribution_denom),
                 "progress": _component_share(weighted_r_prog, contribution_denom),
                 "micro_progress": _component_share(weighted_r_micro, contribution_denom),
@@ -398,7 +407,7 @@ def evaluate_saved_checkpoint(run_dir: Path, selection: CheckpointSelection) -> 
             "mean_abs_final_theta": float(np.mean(final_abs_theta)) if final_abs_theta else 0.0,
             "phase_counts": phase_counts,
             "phase_episode_counts": phase_episode_counts,
-            "episodes_with_approach": float(approach_episodes),
+            "episodes_with_approach": approach_episode_count,
             "micro_progress_counts": micro_progress_counts,
         },
         "comparison_to_logged_summary": {

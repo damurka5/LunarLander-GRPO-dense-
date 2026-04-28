@@ -5,7 +5,15 @@ from verl.utils.lunarlander_shaped_reward import (
     APPROACH,
     DESCEND,
     TOUCHDOWN,
+    PHASE_CURRICULUM_REWARD_PLATEAU,
+    PHASE_CURRICULUM_STEP_LIMIT,
+    PHASE_STOP_REASON_REWARD_PLATEAU,
+    PHASE_STOP_REASON_STEP_LIMIT,
+    REWARD_MODE_BINARY,
+    REWARD_MODE_ENV,
+    LunarLanderPhaseCurriculumConfig,
     LunarLanderRewardConfig,
+    LunarLanderRewardState,
     classify_phase,
     compute_final_reward,
     compute_micro_progress_reward,
@@ -14,6 +22,7 @@ from verl.utils.lunarlander_shaped_reward import (
     compute_step_reward,
     phase_threshold_dict,
     stabilize_phase,
+    update_phase_curriculum_state,
 )
 
 
@@ -29,21 +38,21 @@ def test_phase_classification_maps_many_synthetic_states():
         ([0.25, 0.9, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0], ALIGN),
         ([0.1, 1.1, 0.0, -0.01, 0.5, 0.0, 0.0, 0.0], ALIGN),
         ([0.05, 1.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0], ALIGN),
-        ([0.34, 0.8, 0.0, -0.03, 0.14, 0.0, 0.0, 0.0], ALIGN),
+        ([0.34, 0.8, 0.0, -0.03, 0.14, 0.0, 0.0, 0.0], APPROACH),
         ([0.15, 0.7, 0.0, -0.1, 0.05, 0.0, 0.0, 0.0], DESCEND),
         ([0.1, 0.6, 0.1, -0.3, 0.1, 0.0, 0.0, 0.0], DESCEND),
         ([0.18, 0.5, -0.05, -0.2, -0.1, 0.0, 0.0, 0.0], DESCEND),
-        ([0.0, 0.74, 0.0, -0.06, 0.0, 0.0, 0.0, 0.0], DESCEND),
+        ([0.0, 0.74, 0.0, -0.06, 0.0, 0.0, 0.0, 0.0], ALIGN),
         ([0.19, 0.4, 0.0, -0.15, 0.14, 0.0, 0.0, 0.0], DESCEND),
         ([0.1, 0.2, 0.0, -0.1, 0.05, 0.0, 0.0, 0.0], TOUCHDOWN),
         ([0.05, 0.25, 0.05, -0.1, 0.02, 0.0, 0.0, 0.0], TOUCHDOWN),
         ([0.0, 0.15, 0.0, -0.05, 0.01, 0.0, 0.0, 0.0], TOUCHDOWN),
         ([0.14, 0.29, 0.15, -0.18, 0.09, 0.0, 0.0, 0.0], TOUCHDOWN),
         ([0.05, 0.2, 0.0, -0.1, 0.02, 0.0, 1.0, 1.0], TOUCHDOWN),
-        ([0.15, 0.35, 0.0, -0.2, 0.05, 0.0, 0.0, 0.0], DESCEND),
-        ([0.2, 0.76, 0.0, -0.1, 0.0, 0.0, 0.0, 0.0], ALIGN),
-        ([0.16, 0.29, 0.0, -0.15, 0.05, 0.0, 0.0, 0.0], DESCEND),
-        ([0.12, 0.28, 0.21, -0.1, 0.02, 0.0, 0.0, 0.0], DESCEND),
+        ([0.15, 0.35, 0.0, -0.2, 0.05, 0.0, 0.0, 0.0], TOUCHDOWN),
+        ([0.2, 0.76, 0.0, -0.1, 0.0, 0.0, 0.0, 0.0], DESCEND),
+        ([0.16, 0.29, 0.0, -0.15, 0.05, 0.0, 0.0, 0.0], TOUCHDOWN),
+        ([0.12, 0.28, 0.21, -0.1, 0.02, 0.0, 0.0, 0.0], TOUCHDOWN),
     ]
     for obs, expected_phase in cases:
         assert classify_phase(obs, config) == expected_phase
@@ -71,7 +80,6 @@ def test_progress_reward_fires_only_on_forward_transition():
 
 def test_micro_progress_rewards_fire_once_per_corridor():
     config = LunarLanderRewardConfig(
-        enter_x_corridor_070=0.04,
         enter_x_corridor_050=0.06,
         enter_x_corridor_035=0.08,
     )
@@ -81,15 +89,15 @@ def test_micro_progress_rewards_fire_once_per_corridor():
         APPROACH,
         config,
     )
-    assert reward == config.enter_x_corridor_070 + config.enter_x_corridor_050 + config.enter_x_corridor_035
-    assert events == ["enter_x_corridor_070", "enter_x_corridor_050", "enter_x_corridor_035"]
+    assert reward == config.enter_x_corridor_050 + config.enter_x_corridor_035
+    assert events == ["enter_x_corridor_050", "enter_x_corridor_035"]
 
     reward_again, events_again = compute_micro_progress_reward(
         [0.20, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         [0.34, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         APPROACH,
         config,
-        visited_micro_progress={"enter_x_corridor_070", "enter_x_corridor_050", "enter_x_corridor_035"},
+        visited_micro_progress={"enter_x_corridor_050", "enter_x_corridor_035"},
     )
     assert reward_again == 0.0
     assert events_again == []
@@ -170,7 +178,6 @@ def test_total_reward_composition_adds_terminal_term_only_at_episode_end():
 
 def test_step_reward_adds_micro_progress_with_progress_weight():
     config = LunarLanderRewardConfig(
-        enter_x_corridor_070=0.04,
         enter_x_corridor_050=0.06,
         enter_x_corridor_035=0.08,
     )
@@ -189,13 +196,12 @@ def test_step_reward_adds_micro_progress_with_progress_weight():
         config=config,
         visited_micro_progress=set(),
     )
-    assert reward["r_micro"] == config.enter_x_corridor_070 + config.enter_x_corridor_050 + config.enter_x_corridor_035
-    assert reward["micro_events"] == ["enter_x_corridor_070", "enter_x_corridor_050", "enter_x_corridor_035"]
+    assert reward["r_micro"] == config.enter_x_corridor_050 + config.enter_x_corridor_035
+    assert reward["micro_events"] == ["enter_x_corridor_050", "enter_x_corridor_035"]
 
 
 def test_step_reward_does_not_award_micro_progress_when_episode_starts_inside_corridor():
     config = LunarLanderRewardConfig(
-        enter_x_corridor_070=0.04,
         enter_x_corridor_050=0.06,
         enter_x_corridor_035=0.08,
     )
@@ -237,6 +243,25 @@ def test_subgoal_reward_uses_delta_improvement_within_phase():
     assert reward["r_sub"] > 0.0
 
 
+def test_subgoal_reward_uses_deadband_to_ignore_small_changes():
+    config = LunarLanderRewardConfig(deadband_eps=0.01)
+    prev_obs = [0.30, 1.0, 0.0, -0.2, 0.10, 0.0, 0.0, 0.0]
+    obs = [0.295, 1.0, 0.0, -0.2, 0.10, 0.0, 0.0, 0.0]
+    reward = compute_step_reward(
+        obs=obs,
+        prev_obs=prev_obs,
+        action=0,
+        prev_action=0,
+        phase=ALIGN,
+        prev_phase=ALIGN,
+        terminated=False,
+        truncated=False,
+        info={},
+        config=config,
+    )
+    assert reward["r_sub"] == 0.0
+
+
 def test_subgoal_reward_is_zero_on_phase_change():
     config = LunarLanderRewardConfig()
     prev_obs = [0.34, 1.10, 0.0, -0.02, 0.40, 0.20, 0.0, 0.0]
@@ -273,3 +298,79 @@ def test_subgoal_reward_is_clipped_after_delta_computation():
         config=config,
     )
     assert reward["r_sub"] == 1.0
+
+
+def test_env_reward_mode_uses_raw_env_reward_without_terminal_bonus():
+    config = LunarLanderRewardConfig(reward_mode=REWARD_MODE_ENV, w_env=1.0, w_final=0.0, w_prog=0.0, w_sub=0.0, w_smooth=0.0)
+    reward = compute_step_reward(
+        obs=[0.05, 0.2, 0.05, -0.05, 0.02, 0.0, 1.0, 1.0],
+        prev_obs=[0.10, 0.3, 0.10, -0.10, 0.05, 0.0, 0.0, 0.0],
+        action=2,
+        prev_action=1,
+        phase=TOUCHDOWN,
+        prev_phase=DESCEND,
+        terminated=True,
+        truncated=False,
+        info={},
+        config=config,
+        env_reward=3.5,
+    )
+    assert reward["r_env"] == 3.5
+    assert reward["r_final"] == 0.0
+    assert reward["r_total"] == 3.5
+    assert reward["success"] is True
+
+
+def test_binary_reward_mode_only_uses_terminal_success():
+    config = LunarLanderRewardConfig(reward_mode=REWARD_MODE_BINARY, w_env=0.0, w_prog=0.0, w_sub=0.0, w_smooth=0.0, w_final=1.0)
+    reward = compute_step_reward(
+        obs=[0.05, 0.2, 0.05, -0.05, 0.02, 0.0, 1.0, 1.0],
+        prev_obs=[0.05, 0.3, 0.05, -0.10, 0.02, 0.0, 0.0, 0.0],
+        action=2,
+        prev_action=2,
+        phase=TOUCHDOWN,
+        prev_phase=DESCEND,
+        terminated=True,
+        truncated=False,
+        info={},
+        config=config,
+        env_reward=9.0,
+    )
+    assert reward["r_env"] == 0.0
+    assert reward["r_sub"] == 0.0
+    assert reward["r_prog"] == 0.0
+    assert reward["r_final"] == 1.0
+    assert reward["r_total"] == 1.0
+
+
+def test_phase_curriculum_step_limit_triggers_stop():
+    curriculum = LunarLanderPhaseCurriculumConfig(
+        enabled=True,
+        mode=PHASE_CURRICULUM_STEP_LIMIT,
+        approach_step_limit=2,
+    )
+    state = LunarLanderRewardState()
+    first = update_phase_curriculum_state(state, APPROACH, 0.1, curriculum)
+    state.prev_phase = APPROACH
+    second = update_phase_curriculum_state(state, APPROACH, 0.2, curriculum)
+    assert first["triggered"] is False
+    assert second["triggered"] is True
+    assert second["reason"] == PHASE_STOP_REASON_STEP_LIMIT
+
+
+def test_phase_curriculum_reward_plateau_triggers_after_patience():
+    curriculum = LunarLanderPhaseCurriculumConfig(
+        enabled=True,
+        mode=PHASE_CURRICULUM_REWARD_PLATEAU,
+        approach_reward_patience=2,
+        reward_growth_eps=0.05,
+    )
+    state = LunarLanderRewardState()
+    update_phase_curriculum_state(state, APPROACH, 0.5, curriculum)
+    state.prev_phase = APPROACH
+    plateau_1 = update_phase_curriculum_state(state, APPROACH, 0.0, curriculum)
+    state.prev_phase = APPROACH
+    plateau_2 = update_phase_curriculum_state(state, APPROACH, 0.0, curriculum)
+    assert plateau_1["triggered"] is False
+    assert plateau_2["triggered"] is True
+    assert plateau_2["reason"] == PHASE_STOP_REASON_REWARD_PLATEAU

@@ -29,11 +29,13 @@ from verl.utils.lunarlander_logging import write_trajectory_plot
 from verl.utils.lunarlander_shaped_reward import (
     APPROACH,
     PHASE_NAMES,
+    LunarLanderPhaseCurriculumConfig,
     LunarLanderRewardConfig,
     LunarLanderRewardState,
     classify_phase,
     compute_step_reward,
     stabilize_phase,
+    update_phase_curriculum_state,
 )
 
 FUEL_PROXY_COST = {
@@ -100,6 +102,32 @@ class LunarLanderActorRolloutRefWorker(Worker):
 
     def _reward_config(self) -> LunarLanderRewardConfig:
         return LunarLanderRewardConfig.from_config(self.config)
+
+    def _phase_curriculum_config(self) -> LunarLanderPhaseCurriculumConfig:
+        return LunarLanderPhaseCurriculumConfig.from_config(self.config)
+
+    def _resolve_init_checkpoint_path(self) -> Path | None:
+        raw_path = self.config.model.get("init_checkpoint_path", None)
+        if raw_path in (None, "", "None"):
+            raw_path = self.config.rollout.get("pretrained_checkpoint", None)
+        if raw_path in (None, "", "None"):
+            return None
+        checkpoint_path = Path(str(raw_path)).expanduser()
+        if checkpoint_path.is_dir():
+            candidate = checkpoint_path / "lunarlander_policy.pt"
+            if candidate.exists():
+                checkpoint_path = candidate
+        return checkpoint_path
+
+    def _load_initial_policy(self):
+        checkpoint_path = self._resolve_init_checkpoint_path()
+        if checkpoint_path is None:
+            return
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"Requested LunarLander init checkpoint does not exist: {checkpoint_path}")
+        checkpoint = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        state_dict = checkpoint.get("policy_state_dict", checkpoint)
+        self.policy.load_state_dict(state_dict)
 
     def _build_scheduler(self):
         total_steps = max(int(self.config.actor.optim.get("total_training_steps", 0)), 1)
@@ -218,11 +246,21 @@ class LunarLanderActorRolloutRefWorker(Worker):
             "prev_action",
             "phase_prev",
             "phase_cur",
+            "phase_raw",
+            "phase_step_count",
+            "phase_cumulative_reward",
+            "phase_best_reward",
+            "phase_steps_since_improvement",
+            "phase_stop_triggered",
+            "phase_stop_reason",
+            "phase_stop_phase",
+            "r_env_raw",
             "r_sub_raw",
             "r_prog_raw",
             "r_micro_raw",
             "r_smooth_raw",
             "r_final_raw",
+            "w_env_r_env",
             "w_sub_r_sub",
             "w_prog_r_prog",
             "w_prog_r_micro",
@@ -263,12 +301,15 @@ class LunarLanderActorRolloutRefWorker(Worker):
     def _rollout_episode(self, seed: int, do_sample: bool, temperature: float, split: str, global_steps: int, episode_index: int) -> dict[str, Any]:
         env, obs, _info = self._make_env(seed=seed)
         reward_config = self._reward_config()
+        phase_curriculum = self._phase_curriculum_config()
+        apply_phase_curriculum = phase_curriculum.applies_to_split(split)
         max_steps = int(self.config.rollout.get("max_steps", 400))
 
         observations = []
         actions = []
         old_log_probs = []
         phases = []
+        r_env = []
         r_sub = []
         r_prog = []
         r_micro = []
@@ -296,10 +337,10 @@ class LunarLanderActorRolloutRefWorker(Worker):
             action = int(action_tensor.item())
             log_prob = float(dist.log_prob(action_tensor).item())
 
-            next_obs, _env_reward, terminated, truncated, info = env.step(action)
-            forced_truncated = bool(step == max_steps - 1 and not terminated and not truncated)
-            step_terminated = bool(terminated)
-            step_truncated = bool(truncated or forced_truncated)
+            next_obs, env_reward, terminated_flag, truncated_flag, info = env.step(action)
+            forced_truncated = bool(step == max_steps - 1 and not terminated_flag and not truncated_flag)
+            step_terminated = bool(terminated_flag)
+            step_truncated = bool(truncated_flag or forced_truncated)
             raw_phase = classify_phase(next_obs, reward_config)
             phase = stabilize_phase(raw_phase, reward_state.prev_phase)
             reward_dict = compute_step_reward(
@@ -315,12 +356,28 @@ class LunarLanderActorRolloutRefWorker(Worker):
                 config=reward_config,
                 visited_phases=reward_state.visited_phases,
                 visited_micro_progress=reward_state.visited_micro_progress,
+                env_reward=env_reward,
             )
+            phase_tracking = update_phase_curriculum_state(
+                reward_state=reward_state,
+                phase=phase,
+                step_reward_total=reward_dict["r_total"],
+                curriculum_config=phase_curriculum,
+            )
+            phase_stop_now = False
+            if apply_phase_curriculum and not step_terminated and not step_truncated and phase_tracking["triggered"]:
+                phase_stop_now = True
+                step_truncated = True
+                reward_state.phase_stop_triggered = True
+                reward_state.phase_stop_reason = phase_tracking["reason"]
+                reward_state.phase_stop_phase = phase
+                reward_state.phase_stop_step = step
 
             observations.append(np.asarray(obs, dtype=np.float32))
             actions.append(action)
             old_log_probs.append(log_prob)
             phases.append(reward_dict["phase"])
+            r_env.append(reward_dict["r_env"])
             r_sub.append(reward_dict["r_sub"])
             r_prog.append(reward_dict["r_prog"])
             r_micro.append(reward_dict["r_micro"])
@@ -330,6 +387,7 @@ class LunarLanderActorRolloutRefWorker(Worker):
             fuel_proxy += FUEL_PROXY_COST.get(action, 0.0)
             cumulative_reward += reward_dict["r_total"]
             next_obs_arr = np.asarray(next_obs, dtype=np.float32)
+            weighted_env = reward_config.w_env * reward_dict["r_env"]
             weighted_sub = reward_config.w_sub * reward_dict["r_sub"]
             weighted_prog = reward_config.w_prog * reward_dict["r_prog"]
             weighted_micro = reward_config.w_prog * reward_dict["r_micro"]
@@ -342,17 +400,26 @@ class LunarLanderActorRolloutRefWorker(Worker):
                     "phase_prev": PHASE_NAMES[reward_state.prev_phase] if reward_state.prev_phase is not None else None,
                     "phase_cur": PHASE_NAMES[reward_dict["phase"]],
                     "phase_raw": PHASE_NAMES[raw_phase],
+                    "phase_step_count": phase_tracking["phase_step_count"],
+                    "phase_cumulative_reward": phase_tracking["phase_cumulative_reward"],
+                    "phase_best_reward": phase_tracking["phase_best_reward"],
+                    "phase_steps_since_improvement": phase_tracking["phase_steps_since_improvement"],
+                    "phase_stop_triggered": phase_stop_now,
+                    "phase_stop_reason": reward_state.phase_stop_reason if phase_stop_now else None,
+                    "phase_stop_phase": PHASE_NAMES[phase] if phase_stop_now else None,
                     "obs": np.asarray(obs, dtype=np.float32).tolist(),
                     "next_obs": next_obs_arr.tolist(),
                     "action": action,
                     "prev_action": reward_state.prev_action,
                     "reward": {
+                        "r_env": reward_dict["r_env"],
                         "r_sub": reward_dict["r_sub"],
                         "r_prog": reward_dict["r_prog"],
                         "r_micro": reward_dict["r_micro"],
                         "r_smooth": reward_dict["r_smooth"],
                         "r_final": reward_dict["r_final"],
                         "r_total": reward_dict["r_total"],
+                        "w_env_r_env": weighted_env,
                         "w_sub_r_sub": weighted_sub,
                         "w_prog_r_prog": weighted_prog,
                         "w_prog_r_micro": weighted_micro,
@@ -362,11 +429,11 @@ class LunarLanderActorRolloutRefWorker(Worker):
                     "micro_events": reward_dict["micro_events"],
                     "cumulative_reward": cumulative_reward,
                     "fuel_proxy": fuel_proxy,
-                        "terminated": step_terminated,
-                        "truncated": step_truncated,
-                        "success_flag": bool(reward_dict["success"]),
-                    }
-                )
+                    "terminated": step_terminated,
+                    "truncated": step_truncated,
+                    "success_flag": bool(reward_dict["success"]),
+                }
+            )
 
             obs = next_obs
             reward_state.prev_action = action
@@ -390,6 +457,7 @@ class LunarLanderActorRolloutRefWorker(Worker):
             "split": split,
             "episode_id": episode_id,
             "reward_config": asdict(reward_config),
+            "phase_curriculum": asdict(phase_curriculum),
             "note": "LunarLander is used here as a reward-plumbing sanity check, not as a VLA benchmark.",
             "steps": step_dump,
             "final_outcome": {
@@ -405,8 +473,12 @@ class LunarLanderActorRolloutRefWorker(Worker):
                 "num_action_switches": num_action_switches,
                 "num_phase_transitions": num_phase_transitions,
                 "fuel_proxy": fuel_proxy,
-                "approach_visited": bool(APPROACH in reward_state.visited_phases),
+                "approach_visited": APPROACH in reward_state.visited_phases,
                 "micro_progress_events": sorted(reward_state.visited_micro_progress),
+                "phase_stop_triggered": bool(reward_state.phase_stop_triggered),
+                "phase_stop_reason": reward_state.phase_stop_reason,
+                "phase_stop_phase": PHASE_NAMES[reward_state.phase_stop_phase] if reward_state.phase_stop_phase is not None else None,
+                "phase_stop_step": reward_state.phase_stop_step,
             },
         }
         audit_rows = []
@@ -430,11 +502,21 @@ class LunarLanderActorRolloutRefWorker(Worker):
                     "prev_action": item["prev_action"],
                     "phase_prev": item["phase_prev"],
                     "phase_cur": item["phase_cur"],
+                    "phase_raw": item["phase_raw"],
+                    "phase_step_count": item["phase_step_count"],
+                    "phase_cumulative_reward": item["phase_cumulative_reward"],
+                    "phase_best_reward": item["phase_best_reward"],
+                    "phase_steps_since_improvement": item["phase_steps_since_improvement"],
+                    "phase_stop_triggered": item["phase_stop_triggered"],
+                    "phase_stop_reason": item["phase_stop_reason"],
+                    "phase_stop_phase": item["phase_stop_phase"],
+                    "r_env_raw": item["reward"]["r_env"],
                     "r_sub_raw": item["reward"]["r_sub"],
                     "r_prog_raw": item["reward"]["r_prog"],
                     "r_micro_raw": item["reward"]["r_micro"],
                     "r_smooth_raw": item["reward"]["r_smooth"],
                     "r_final_raw": item["reward"]["r_final"],
+                    "w_env_r_env": item["reward"]["w_env_r_env"],
                     "w_sub_r_sub": item["reward"]["w_sub_r_sub"],
                     "w_prog_r_prog": item["reward"]["w_prog_r_prog"],
                     "w_prog_r_micro": item["reward"]["w_prog_r_micro"],
@@ -456,6 +538,7 @@ class LunarLanderActorRolloutRefWorker(Worker):
             "actions": actions,
             "old_log_probs": old_log_probs,
             "phase": phases,
+            "r_env": r_env,
             "r_sub": r_sub,
             "r_prog": r_prog,
             "r_micro": r_micro,
@@ -478,11 +561,13 @@ class LunarLanderActorRolloutRefWorker(Worker):
             "trajectory_dump": json.dumps(trajectory_payload),
             "trajectory_payload": trajectory_payload,
             "audit_rows": audit_rows,
+            "approach_visited": APPROACH in reward_state.visited_phases,
             "micro_progress_events": sorted(reward_state.visited_micro_progress),
-            "received_x_corridor_070": "enter_x_corridor_070" in reward_state.visited_micro_progress,
             "received_x_corridor_050": "enter_x_corridor_050" in reward_state.visited_micro_progress,
             "received_x_corridor_035": "enter_x_corridor_035" in reward_state.visited_micro_progress,
-            "approach_visited": APPROACH in reward_state.visited_phases,
+            "phase_stop_triggered": bool(reward_state.phase_stop_triggered),
+            "phase_stop_reason": reward_state.phase_stop_reason,
+            "phase_stop_phase": reward_state.phase_stop_phase if reward_state.phase_stop_phase is not None else -1,
         }
 
     def _pad_episodes(self, episodes: list[dict[str, Any]]) -> DataProto:
@@ -497,6 +582,7 @@ class LunarLanderActorRolloutRefWorker(Worker):
         observations = torch.zeros((batch_size, max_steps, obs_dim), dtype=torch.float32)
         old_log_probs = torch.zeros((batch_size, max_steps), dtype=torch.float32)
         phase = torch.full((batch_size, max_steps), -1, dtype=torch.long)
+        r_env = torch.zeros((batch_size, max_steps), dtype=torch.float32)
         r_sub = torch.zeros((batch_size, max_steps), dtype=torch.float32)
         r_prog = torch.zeros((batch_size, max_steps), dtype=torch.float32)
         r_micro = torch.zeros((batch_size, max_steps), dtype=torch.float32)
@@ -518,10 +604,13 @@ class LunarLanderActorRolloutRefWorker(Worker):
         final_vx = torch.zeros(batch_size, dtype=torch.float32)
         final_vy = torch.zeros(batch_size, dtype=torch.float32)
         final_theta = torch.zeros(batch_size, dtype=torch.float32)
-        received_x_corridor_070 = torch.zeros(batch_size, dtype=torch.bool)
+        approach_visited = torch.zeros(batch_size, dtype=torch.bool)
         received_x_corridor_050 = torch.zeros(batch_size, dtype=torch.bool)
         received_x_corridor_035 = torch.zeros(batch_size, dtype=torch.bool)
-        approach_visited = torch.zeros(batch_size, dtype=torch.bool)
+        phase_stop_triggered = torch.zeros(batch_size, dtype=torch.bool)
+        stopped_by_phase_step_limit = torch.zeros(batch_size, dtype=torch.bool)
+        stopped_by_phase_reward_plateau = torch.zeros(batch_size, dtype=torch.bool)
+        phase_stop_phase = torch.full((batch_size,), -1, dtype=torch.long)
         trajectory_dumps = []
 
         for batch_idx, episode in enumerate(episodes):
@@ -540,10 +629,13 @@ class LunarLanderActorRolloutRefWorker(Worker):
             final_vx[batch_idx] = episode["final_vx"]
             final_vy[batch_idx] = episode["final_vy"]
             final_theta[batch_idx] = episode["final_theta"]
-            received_x_corridor_070[batch_idx] = episode["received_x_corridor_070"]
+            approach_visited[batch_idx] = episode["approach_visited"]
             received_x_corridor_050[batch_idx] = episode["received_x_corridor_050"]
             received_x_corridor_035[batch_idx] = episode["received_x_corridor_035"]
-            approach_visited[batch_idx] = episode["approach_visited"]
+            phase_stop_triggered[batch_idx] = episode["phase_stop_triggered"]
+            stopped_by_phase_step_limit[batch_idx] = episode["phase_stop_reason"] == "step_limit"
+            stopped_by_phase_reward_plateau[batch_idx] = episode["phase_stop_reason"] == "reward_plateau"
+            phase_stop_phase[batch_idx] = episode["phase_stop_phase"]
             trajectory_dumps.append(episode["trajectory_dump"])
 
             if steps == 0:
@@ -553,6 +645,7 @@ class LunarLanderActorRolloutRefWorker(Worker):
             action_tensor = torch.tensor(np.asarray(episode["actions"], dtype=np.int64)).unsqueeze(-1)
             log_prob_tensor = torch.tensor(np.asarray(episode["old_log_probs"], dtype=np.float32))
             phase_tensor = torch.tensor(np.asarray(episode["phase"], dtype=np.int64))
+            r_env_tensor = torch.tensor(np.asarray(episode["r_env"], dtype=np.float32))
             r_sub_tensor = torch.tensor(np.asarray(episode["r_sub"], dtype=np.float32))
             r_prog_tensor = torch.tensor(np.asarray(episode["r_prog"], dtype=np.float32))
             r_micro_tensor = torch.tensor(np.asarray(episode["r_micro"], dtype=np.float32))
@@ -567,6 +660,7 @@ class LunarLanderActorRolloutRefWorker(Worker):
             observations[batch_idx, :steps] = obs_tensor
             old_log_probs[batch_idx, :steps] = log_prob_tensor
             phase[batch_idx, :steps] = phase_tensor
+            r_env[batch_idx, :steps] = r_env_tensor
             r_sub[batch_idx, :steps] = r_sub_tensor
             r_prog[batch_idx, :steps] = r_prog_tensor
             r_micro[batch_idx, :steps] = r_micro_tensor
@@ -582,6 +676,7 @@ class LunarLanderActorRolloutRefWorker(Worker):
             "observations": observations.to(self.device),
             "old_log_probs": old_log_probs.to(self.device),
             "phase": phase.to(self.device),
+            "r_env": r_env.to(self.device),
             "r_sub": r_sub.to(self.device),
             "r_prog": r_prog.to(self.device),
             "r_micro": r_micro.to(self.device),
@@ -603,10 +698,13 @@ class LunarLanderActorRolloutRefWorker(Worker):
             "final_vx": final_vx.to(self.device),
             "final_vy": final_vy.to(self.device),
             "final_theta": final_theta.to(self.device),
-            "received_x_corridor_070": received_x_corridor_070.to(self.device),
+            "approach_visited": approach_visited.to(self.device),
             "received_x_corridor_050": received_x_corridor_050.to(self.device),
             "received_x_corridor_035": received_x_corridor_035.to(self.device),
-            "approach_visited": approach_visited.to(self.device),
+            "phase_stop_triggered": phase_stop_triggered.to(self.device),
+            "stopped_by_phase_step_limit": stopped_by_phase_step_limit.to(self.device),
+            "stopped_by_phase_reward_plateau": stopped_by_phase_reward_plateau.to(self.device),
+            "phase_stop_phase": phase_stop_phase.to(self.device),
         }
         return DataProto.from_dict(tensors=tensors, non_tensors={"trajectory_dump": trajectory_dumps})
 
@@ -616,6 +714,7 @@ class LunarLanderActorRolloutRefWorker(Worker):
         obs_dim = int(self.config.rollout.get("observation_dim", 8))
         action_dim = int(self.config.rollout.get("action_dim", 4))
         self.policy = LunarLanderPolicy(obs_dim=obs_dim, hidden_size=hidden_size, action_dim=action_dim).to(self.device)
+        self._load_initial_policy()
 
         if self._is_actor:
             self.optimizer = torch.optim.Adam(
@@ -653,7 +752,7 @@ class LunarLanderActorRolloutRefWorker(Worker):
             for episode_index, seed in enumerate(seeds)
         ]
 
-        if meta_info.get("validate", False):
+        if meta_info.get("validate", False) and bool(meta_info.get("validate_dump_trajectories", True)):
             self._write_trajectory_dumps([episode["trajectory_payload"] for episode in episodes], global_steps)
         self._write_audit_traces(episodes=episodes, split=split, global_steps=global_steps)
 

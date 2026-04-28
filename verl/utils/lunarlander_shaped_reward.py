@@ -1,10 +1,4 @@
-"""Reward shaping utilities for the LunarLander sanity-check benchmark.
-
-This module intentionally treats LunarLander as a controlled engineering testbed,
-not as a vision-language-action benchmark. The phase-based reward decomposition is
-only meant to validate per-step reward plumbing before transferring the pattern to
-more VLA-like environments.
-"""
+"""Reward shaping and phase-curriculum helpers for the LunarLander benchmark."""
 
 from __future__ import annotations
 
@@ -26,12 +20,40 @@ PHASE_NAMES = {
     TOUCHDOWN: "TOUCHDOWN",
 }
 
+REWARD_MODE_ENV = "lunarlander_env"
+REWARD_MODE_BINARY = "lunarlander_binary"
+REWARD_MODE_PHASE_SPARSE = "lunarlander_phase_sparse"
+REWARD_MODE_PHASE_SHAPED = "lunarlander_shaped"
+REWARD_MODE_BINARY_ALIAS = "terminal_only"
+LUNARLANDER_STEP_REWARD_MODES = {
+    REWARD_MODE_ENV,
+    REWARD_MODE_BINARY,
+    REWARD_MODE_PHASE_SPARSE,
+    REWARD_MODE_PHASE_SHAPED,
+    REWARD_MODE_BINARY_ALIAS,
+}
+
+PHASE_CURRICULUM_NONE = "none"
+PHASE_CURRICULUM_STEP_LIMIT = "step_limit"
+PHASE_CURRICULUM_REWARD_PLATEAU = "reward_plateau"
+PHASE_STOP_REASON_STEP_LIMIT = "step_limit"
+PHASE_STOP_REASON_REWARD_PLATEAU = "reward_plateau"
+
 ACTION_TO_VECTOR = {
     0: np.array([0.0, 0.0], dtype=np.float32),
     1: np.array([-1.0, 0.0], dtype=np.float32),
     2: np.array([0.0, 1.0], dtype=np.float32),
     3: np.array([1.0, 0.0], dtype=np.float32),
 }
+PHASE_COMPARISON_EPS = 1e-6
+
+
+def normalize_reward_mode(mode: str | None) -> str:
+    if mode in (None, ""):
+        return REWARD_MODE_PHASE_SHAPED
+    if mode == REWARD_MODE_BINARY_ALIAS:
+        return REWARD_MODE_BINARY
+    return str(mode)
 
 
 @dataclass
@@ -40,105 +62,180 @@ class LunarLanderRewardState:
     prev_action: int | None = None
     visited_phases: set[int] = field(default_factory=set)
     visited_micro_progress: set[str] = field(default_factory=set)
+    current_phase_step_count: int = 0
+    current_phase_cumulative_reward: float = 0.0
+    current_phase_best_reward: float = 0.0
+    current_phase_steps_since_improvement: int = 0
+    phase_stop_triggered: bool = False
+    phase_stop_reason: str | None = None
+    phase_stop_phase: int | None = None
+    phase_stop_step: int | None = None
 
 
 @dataclass
 class LunarLanderRewardConfig:
-    w_sub: float = 0.10
-    w_prog: float = 0.30
-    w_smooth: float = 0.005
+    reward_mode: str = REWARD_MODE_PHASE_SHAPED
+    w_env: float = 0.0
+    w_sub: float = 0.20
+    w_prog: float = 0.40
+    w_smooth: float = 0.002
     w_final: float = 1.00
-    center_x_abs_for_align: float = 0.35
-    center_x_abs_for_descend: float = 0.20
-    center_x_abs_for_touchdown: float = 0.15
-    angle_abs_for_descend: float = 0.15
-    angle_abs_for_touchdown: float = 0.10
-    height_for_descend: float = 0.75
-    height_for_touchdown: float = 0.30
-    horizontal_speed_abs_for_touchdown: float = 0.20
-    vertical_speed_abs_for_touchdown: float = 0.20
-    vertical_speed_min_for_descend: float = -0.05
+    center_x_abs_for_align: float = 0.30
+    center_x_abs_for_descend: float = 0.25
+    center_x_abs_for_touchdown: float = 0.18
+    angle_abs_for_descend: float = 0.20
+    angle_abs_for_touchdown: float = 0.12
+    height_for_descend: float = 0.90
+    height_for_touchdown: float = 0.35
+    horizontal_speed_abs_for_touchdown: float = 0.25
+    vertical_speed_abs_for_touchdown: float = 0.25
+    vertical_speed_min_for_descend: float = -0.10
     descent_target_height: float = 0.50
-    approach_x: float = 1.0
-    approach_vx: float = 0.3
-    align_x: float = 0.7
-    align_theta: float = 1.0
-    align_omega: float = 0.3
-    descend_y: float = 0.5
-    descend_vy: float = 1.0
-    descend_x: float = 0.3
-    touchdown_vx: float = 0.7
-    touchdown_vy: float = 1.0
-    touchdown_theta: float = 0.7
-    touchdown_omega: float = 0.3
     enter_align: float = 0.25
-    enter_descend: float = 0.25
-    enter_touchdown: float = 0.25
-    enter_x_corridor_070: float = 0.0
-    enter_x_corridor_050: float = 0.0
-    enter_x_corridor_035: float = 0.0
+    enter_descend: float = 0.30
+    enter_touchdown: float = 0.40
+    enter_x_corridor_050: float = 0.05
+    enter_x_corridor_035: float = 0.08
+    deadband_eps: float = 0.01
     smoothness_mode: str = "vector_l2"
     switch_penalty: float = 0.10
-    subgoal_min: float = -1.0
-    subgoal_max: float = 0.0
-    max_abs_x: float = 0.20
-    max_abs_vx: float = 0.20
-    max_abs_vy: float = 0.20
-    max_abs_theta: float = 0.15
+    max_abs_x: float = 0.25
+    max_abs_vx: float = 0.25
+    max_abs_vy: float = 0.25
+    max_abs_theta: float = 0.18
 
     @classmethod
     def from_config(cls, config: Any) -> "LunarLanderRewardConfig":
         reward_cfg = config.get("reward", config)
         weights = reward_cfg.get("weights", {})
         thresholds = reward_cfg.get("phase_thresholds", {})
-        coeffs = reward_cfg.get("coeffs", {})
         progress = reward_cfg.get("progress_rewards", {})
         micro_progress = reward_cfg.get("micro_progress_rewards", {})
+        subgoal = reward_cfg.get("subgoal", {})
         smoothness = reward_cfg.get("smoothness", {})
         success = reward_cfg.get("success", {})
         return cls(
-            w_sub=float(weights.get("sub", 0.10)),
-            w_prog=float(weights.get("prog", 0.30)),
-            w_smooth=float(weights.get("smooth", 0.005)),
+            reward_mode=normalize_reward_mode(reward_cfg.get("mode", REWARD_MODE_PHASE_SHAPED)),
+            w_env=float(weights.get("env", 0.0)),
+            w_sub=float(weights.get("sub", 0.20)),
+            w_prog=float(weights.get("prog", 0.40)),
+            w_smooth=float(weights.get("smooth", 0.002)),
             w_final=float(weights.get("final", 1.00)),
-            center_x_abs_for_align=float(thresholds.get("center_x_abs_for_align", 0.35)),
-            center_x_abs_for_descend=float(thresholds.get("center_x_abs_for_descend", 0.20)),
-            center_x_abs_for_touchdown=float(thresholds.get("center_x_abs_for_touchdown", 0.15)),
-            angle_abs_for_descend=float(thresholds.get("angle_abs_for_descend", 0.15)),
-            angle_abs_for_touchdown=float(thresholds.get("angle_abs_for_touchdown", 0.10)),
-            height_for_descend=float(thresholds.get("height_for_descend", 0.75)),
-            height_for_touchdown=float(thresholds.get("height_for_touchdown", 0.30)),
-            horizontal_speed_abs_for_touchdown=float(thresholds.get("horizontal_speed_abs_for_touchdown", 0.20)),
-            vertical_speed_abs_for_touchdown=float(thresholds.get("vertical_speed_abs_for_touchdown", 0.20)),
-            vertical_speed_min_for_descend=float(thresholds.get("vertical_speed_min_for_descend", -0.05)),
+            center_x_abs_for_align=float(thresholds.get("center_x_abs_for_align", 0.30)),
+            center_x_abs_for_descend=float(thresholds.get("center_x_abs_for_descend", 0.25)),
+            center_x_abs_for_touchdown=float(thresholds.get("center_x_abs_for_touchdown", 0.18)),
+            angle_abs_for_descend=float(thresholds.get("angle_abs_for_descend", 0.20)),
+            angle_abs_for_touchdown=float(thresholds.get("angle_abs_for_touchdown", 0.12)),
+            height_for_descend=float(thresholds.get("height_for_descend", 0.90)),
+            height_for_touchdown=float(thresholds.get("height_for_touchdown", 0.35)),
+            horizontal_speed_abs_for_touchdown=float(thresholds.get("horizontal_speed_abs_for_touchdown", 0.25)),
+            vertical_speed_abs_for_touchdown=float(thresholds.get("vertical_speed_abs_for_touchdown", 0.25)),
+            vertical_speed_min_for_descend=float(thresholds.get("vertical_speed_min_for_descend", -0.10)),
             descent_target_height=float(thresholds.get("descent_target_height", 0.50)),
-            approach_x=float(coeffs.get("approach_x", 1.0)),
-            approach_vx=float(coeffs.get("approach_vx", 0.3)),
-            align_x=float(coeffs.get("align_x", 0.7)),
-            align_theta=float(coeffs.get("align_theta", 1.0)),
-            align_omega=float(coeffs.get("align_omega", 0.3)),
-            descend_y=float(coeffs.get("descend_y", 0.5)),
-            descend_vy=float(coeffs.get("descend_vy", 1.0)),
-            descend_x=float(coeffs.get("descend_x", 0.3)),
-            touchdown_vx=float(coeffs.get("touchdown_vx", 0.7)),
-            touchdown_vy=float(coeffs.get("touchdown_vy", 1.0)),
-            touchdown_theta=float(coeffs.get("touchdown_theta", 0.7)),
-            touchdown_omega=float(coeffs.get("touchdown_omega", 0.3)),
             enter_align=float(progress.get("enter_align", 0.25)),
-            enter_descend=float(progress.get("enter_descend", 0.25)),
-            enter_touchdown=float(progress.get("enter_touchdown", 0.25)),
-            enter_x_corridor_070=float(micro_progress.get("enter_x_corridor_070", 0.0)),
-            enter_x_corridor_050=float(micro_progress.get("enter_x_corridor_050", 0.0)),
-            enter_x_corridor_035=float(micro_progress.get("enter_x_corridor_035", 0.0)),
+            enter_descend=float(progress.get("enter_descend", 0.30)),
+            enter_touchdown=float(progress.get("enter_touchdown", 0.40)),
+            enter_x_corridor_050=float(micro_progress.get("enter_x_corridor_050", 0.05)),
+            enter_x_corridor_035=float(micro_progress.get("enter_x_corridor_035", 0.08)),
+            deadband_eps=float(subgoal.get("deadband_eps", 0.01)),
             smoothness_mode=str(smoothness.get("mode", "vector_l2")),
             switch_penalty=float(smoothness.get("switch_penalty", 0.10)),
-            subgoal_min=float(reward_cfg.get("subgoal_min", -1.0)),
-            subgoal_max=float(reward_cfg.get("subgoal_max", 0.0)),
-            max_abs_x=float(success.get("max_abs_x", 0.20)),
-            max_abs_vx=float(success.get("max_abs_vx", 0.20)),
-            max_abs_vy=float(success.get("max_abs_vy", 0.20)),
-            max_abs_theta=float(success.get("max_abs_theta", 0.15)),
+            max_abs_x=float(success.get("max_abs_x", 0.25)),
+            max_abs_vx=float(success.get("max_abs_vx", 0.25)),
+            max_abs_vy=float(success.get("max_abs_vy", 0.25)),
+            max_abs_theta=float(success.get("max_abs_theta", 0.18)),
         )
+
+    @property
+    def uses_env_reward(self) -> bool:
+        return self.reward_mode == REWARD_MODE_ENV and self.w_env != 0.0
+
+    @property
+    def uses_subgoal_reward(self) -> bool:
+        return self.reward_mode == REWARD_MODE_PHASE_SHAPED and self.w_sub != 0.0
+
+    @property
+    def uses_progress_reward(self) -> bool:
+        return self.reward_mode in {REWARD_MODE_PHASE_SPARSE, REWARD_MODE_PHASE_SHAPED} and self.w_prog != 0.0
+
+    @property
+    def uses_micro_progress_reward(self) -> bool:
+        return self.reward_mode == REWARD_MODE_PHASE_SHAPED and self.w_prog != 0.0
+
+    @property
+    def uses_smoothness_reward(self) -> bool:
+        return self.reward_mode in {REWARD_MODE_PHASE_SPARSE, REWARD_MODE_PHASE_SHAPED} and self.w_smooth != 0.0
+
+    @property
+    def uses_final_reward(self) -> bool:
+        return self.reward_mode in {REWARD_MODE_BINARY, REWARD_MODE_PHASE_SPARSE, REWARD_MODE_PHASE_SHAPED} and self.w_final != 0.0
+
+
+@dataclass
+class LunarLanderPhaseCurriculumConfig:
+    enabled: bool = False
+    mode: str = PHASE_CURRICULUM_NONE
+    apply_on_validation: bool = False
+    reset_on_limit: bool = True
+    approach_step_limit: int | None = None
+    align_step_limit: int | None = None
+    descend_step_limit: int | None = None
+    touchdown_step_limit: int | None = None
+    approach_reward_patience: int | None = None
+    align_reward_patience: int | None = None
+    descend_reward_patience: int | None = None
+    touchdown_reward_patience: int | None = None
+    reward_growth_eps: float = 0.01
+
+    @classmethod
+    def from_config(cls, config: Any) -> "LunarLanderPhaseCurriculumConfig":
+        curriculum_cfg = config.get("phase_curriculum", {})
+        step_limits = curriculum_cfg.get("step_limits", {})
+        reward_limits = curriculum_cfg.get("reward_limits", {})
+        mode = str(curriculum_cfg.get("mode", PHASE_CURRICULUM_NONE))
+        enabled = bool(curriculum_cfg.get("enabled", False)) and mode != PHASE_CURRICULUM_NONE
+        return cls(
+            enabled=enabled,
+            mode=mode,
+            apply_on_validation=bool(curriculum_cfg.get("apply_on_validation", False)),
+            reset_on_limit=bool(curriculum_cfg.get("reset_on_limit", True)),
+            approach_step_limit=_optional_int(step_limits.get("approach")),
+            align_step_limit=_optional_int(step_limits.get("align")),
+            descend_step_limit=_optional_int(step_limits.get("descend")),
+            touchdown_step_limit=_optional_int(step_limits.get("touchdown")),
+            approach_reward_patience=_optional_int(reward_limits.get("approach_patience")),
+            align_reward_patience=_optional_int(reward_limits.get("align_patience")),
+            descend_reward_patience=_optional_int(reward_limits.get("descend_patience")),
+            touchdown_reward_patience=_optional_int(reward_limits.get("touchdown_patience")),
+            reward_growth_eps=float(reward_limits.get("growth_eps", 0.01)),
+        )
+
+    def applies_to_split(self, split: str) -> bool:
+        if not self.enabled or self.mode == PHASE_CURRICULUM_NONE:
+            return False
+        return split != "val" or self.apply_on_validation
+
+    def step_limit_for_phase(self, phase: int) -> int | None:
+        return {
+            APPROACH: self.approach_step_limit,
+            ALIGN: self.align_step_limit,
+            DESCEND: self.descend_step_limit,
+            TOUCHDOWN: self.touchdown_step_limit,
+        }.get(int(phase))
+
+    def reward_patience_for_phase(self, phase: int) -> int | None:
+        return {
+            APPROACH: self.approach_reward_patience,
+            ALIGN: self.align_reward_patience,
+            DESCEND: self.descend_reward_patience,
+            TOUCHDOWN: self.touchdown_reward_patience,
+        }.get(int(phase))
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    return int(value)
 
 
 def _as_obs_array(obs: Any) -> np.ndarray:
@@ -159,24 +256,22 @@ def classify_phase(obs, config: LunarLanderRewardConfig) -> int:
     x, y, vx, vy, theta, _omega, left_leg, right_leg = _parse_obs(obs)
     both_legs = left_leg > 0.5 and right_leg > 0.5
     near_touchdown_state = (
-        y <= config.height_for_touchdown
-        and abs(x) <= config.center_x_abs_for_touchdown
-        and abs(theta) <= config.angle_abs_for_touchdown
-        and abs(vx) <= config.horizontal_speed_abs_for_touchdown
-        and abs(vy) <= config.vertical_speed_abs_for_touchdown
+        y <= config.height_for_touchdown + PHASE_COMPARISON_EPS
+        and abs(x) <= config.center_x_abs_for_touchdown + PHASE_COMPARISON_EPS
+        and abs(theta) <= config.angle_abs_for_touchdown + PHASE_COMPARISON_EPS
+        and abs(vx) <= config.horizontal_speed_abs_for_touchdown + PHASE_COMPARISON_EPS
+        and abs(vy) <= config.vertical_speed_abs_for_touchdown + PHASE_COMPARISON_EPS
     )
-
-    # Order matters: terminal-like phases are strictly narrower than broader approach phases.
     if both_legs or near_touchdown_state:
         return TOUCHDOWN
     if (
-        y <= config.height_for_descend
-        and abs(x) <= config.center_x_abs_for_descend
-        and abs(theta) <= config.angle_abs_for_descend
-        and vy <= config.vertical_speed_min_for_descend
+        y <= config.height_for_descend + PHASE_COMPARISON_EPS
+        and abs(x) <= config.center_x_abs_for_descend + PHASE_COMPARISON_EPS
+        and abs(theta) <= config.angle_abs_for_descend + PHASE_COMPARISON_EPS
+        and vy <= config.vertical_speed_min_for_descend + PHASE_COMPARISON_EPS
     ):
         return DESCEND
-    if abs(x) <= config.center_x_abs_for_align:
+    if abs(x) <= config.center_x_abs_for_align + PHASE_COMPARISON_EPS:
         return ALIGN
     return APPROACH
 
@@ -187,14 +282,16 @@ def stabilize_phase(raw_phase: int, prev_phase: int | None) -> int:
     return int(max(raw_phase, prev_phase))
 
 
-def phase_threshold_dict(config: LunarLanderRewardConfig) -> dict[str, dict[str, float]]:
+def phase_threshold_dict(config: LunarLanderRewardConfig) -> dict[str, dict[str, Any]]:
     return {
         "APPROACH": {
+            "default_fallback": 1.0,
+            "description": "Active when ALIGN, DESCEND, and TOUCHDOWN conditions are not met.",
             "abs_x_gt": config.center_x_abs_for_align,
         },
         "ALIGN": {
             "abs_x_lte": config.center_x_abs_for_align,
-            "abs_x_descend_gt": config.center_x_abs_for_descend,
+            "description": "Centered enough to stop treating the state as APPROACH, but not yet descending cleanly.",
         },
         "DESCEND": {
             "y_lte": config.height_for_descend,
@@ -212,19 +309,19 @@ def phase_threshold_dict(config: LunarLanderRewardConfig) -> dict[str, dict[str,
     }
 
 
-def _compute_subgoal_potential(obs, phase: int, config: LunarLanderRewardConfig) -> float:
+def _compute_subgoal_error(obs, phase: int, config: LunarLanderRewardConfig) -> float:
     x, y, vx, vy, theta, omega, _left_leg, _right_leg = _parse_obs(obs)
     if phase == APPROACH:
-        raw_score = -(config.approach_x * abs(x) + config.approach_vx * abs(vx))
+        error = abs(x) + 0.2 * abs(vx) + 0.1 * abs(theta)
     elif phase == ALIGN:
-        raw_score = -(config.align_x * abs(x) + config.align_theta * abs(theta) + config.align_omega * abs(omega))
+        error = 0.7 * abs(x) + 1.0 * abs(theta) + 0.3 * abs(omega)
     elif phase == DESCEND:
-        raw_score = -(config.descend_y * abs(y - config.descent_target_height) + config.descend_vy * abs(vy) + config.descend_x * abs(x))
+        error = 0.5 * abs(y - config.descent_target_height) + 1.0 * abs(vy) + 0.3 * abs(x)
     elif phase == TOUCHDOWN:
-        raw_score = -(config.touchdown_vx * abs(vx) + config.touchdown_vy * abs(vy) + config.touchdown_theta * abs(theta) + config.touchdown_omega * abs(omega))
+        error = 0.7 * abs(vx) + 1.0 * abs(vy) + 0.7 * abs(theta) + 0.3 * abs(omega)
     else:
         raise ValueError(f"Unknown phase: {phase}")
-    return float(np.clip(raw_score, config.subgoal_min, config.subgoal_max))
+    return float(error)
 
 
 def compute_subgoal_reward(
@@ -236,9 +333,12 @@ def compute_subgoal_reward(
 ) -> float:
     if prev_obs is None or prev_phase is None or prev_phase != phase:
         return 0.0
-    current_potential = _compute_subgoal_potential(obs, phase, config)
-    prev_potential = _compute_subgoal_potential(prev_obs, phase, config)
-    return float(current_potential - prev_potential)
+    current_error = _compute_subgoal_error(obs, phase, config)
+    prev_error = _compute_subgoal_error(prev_obs, phase, config)
+    delta = prev_error - current_error
+    if abs(delta) < config.deadband_eps:
+        return 0.0
+    return float(np.clip(delta, -1.0, 1.0))
 
 
 def compute_progress_reward(
@@ -277,7 +377,6 @@ def compute_micro_progress_reward(
     reward = 0.0
     triggered_events: list[str] = []
     thresholds = [
-        ("enter_x_corridor_070", 0.70, config.enter_x_corridor_070),
         ("enter_x_corridor_050", 0.50, config.enter_x_corridor_050),
         ("enter_x_corridor_035", 0.35, config.enter_x_corridor_035),
     ]
@@ -327,6 +426,52 @@ def compute_final_reward(obs, terminated: bool, truncated: bool, info: dict | No
     return 1.0 if infer_success(obs, info, config) else 0.0
 
 
+def update_phase_curriculum_state(
+    reward_state: LunarLanderRewardState,
+    phase: int,
+    step_reward_total: float,
+    curriculum_config: LunarLanderPhaseCurriculumConfig,
+) -> dict[str, Any]:
+    if reward_state.prev_phase != phase:
+        reward_state.current_phase_step_count = 1
+        reward_state.current_phase_cumulative_reward = float(step_reward_total)
+        reward_state.current_phase_best_reward = float(step_reward_total)
+        reward_state.current_phase_steps_since_improvement = 0
+    else:
+        reward_state.current_phase_step_count += 1
+        reward_state.current_phase_cumulative_reward += float(step_reward_total)
+        if reward_state.current_phase_cumulative_reward > reward_state.current_phase_best_reward + curriculum_config.reward_growth_eps:
+            reward_state.current_phase_best_reward = float(reward_state.current_phase_cumulative_reward)
+            reward_state.current_phase_steps_since_improvement = 0
+        else:
+            reward_state.current_phase_steps_since_improvement += 1
+
+    decision = {
+        "triggered": False,
+        "reason": None,
+        "phase": int(phase),
+        "phase_name": PHASE_NAMES[int(phase)],
+        "phase_step_count": int(reward_state.current_phase_step_count),
+        "phase_cumulative_reward": float(reward_state.current_phase_cumulative_reward),
+        "phase_best_reward": float(reward_state.current_phase_best_reward),
+        "phase_steps_since_improvement": int(reward_state.current_phase_steps_since_improvement),
+    }
+    if not curriculum_config.enabled:
+        return decision
+
+    if curriculum_config.mode == PHASE_CURRICULUM_STEP_LIMIT:
+        step_limit = curriculum_config.step_limit_for_phase(phase)
+        if step_limit is not None and reward_state.current_phase_step_count >= step_limit:
+            decision["triggered"] = True
+            decision["reason"] = PHASE_STOP_REASON_STEP_LIMIT
+    elif curriculum_config.mode == PHASE_CURRICULUM_REWARD_PLATEAU:
+        patience = curriculum_config.reward_patience_for_phase(phase)
+        if patience is not None and reward_state.current_phase_steps_since_improvement >= patience:
+            decision["triggered"] = True
+            decision["reason"] = PHASE_STOP_REASON_REWARD_PLATEAU
+    return decision
+
+
 def compute_step_reward(
     obs,
     prev_obs,
@@ -340,28 +485,42 @@ def compute_step_reward(
     config,
     visited_phases: set[int] | None = None,
     visited_micro_progress: set[str] | None = None,
+    env_reward: float = 0.0,
 ):
     reward_config = config if isinstance(config, LunarLanderRewardConfig) else LunarLanderRewardConfig.from_config(config)
-    r_sub = compute_subgoal_reward(obs, phase, reward_config, prev_obs=prev_obs, prev_phase=prev_phase)
-    r_prog = compute_progress_reward(prev_phase, phase, reward_config, visited_phases=visited_phases)
-    r_micro, micro_events = compute_micro_progress_reward(
-        obs,
-        prev_obs,
-        phase,
-        reward_config,
-        visited_micro_progress=visited_micro_progress,
+    success = bool((terminated or truncated) and infer_success(obs, info, reward_config))
+
+    r_env = float(env_reward) if reward_config.uses_env_reward else 0.0
+    r_sub = compute_subgoal_reward(obs, phase, reward_config, prev_obs=prev_obs, prev_phase=prev_phase) if reward_config.uses_subgoal_reward else 0.0
+    r_prog = (
+        compute_progress_reward(prev_phase, phase, reward_config, visited_phases=visited_phases)
+        if reward_config.uses_progress_reward
+        else 0.0
     )
-    r_smooth = compute_smoothness_reward(prev_action, action, reward_config)
-    r_final = compute_final_reward(obs, terminated, truncated, info, reward_config)
+    if reward_config.uses_micro_progress_reward:
+        r_micro, micro_events = compute_micro_progress_reward(
+            obs,
+            prev_obs,
+            phase,
+            reward_config,
+            visited_micro_progress=visited_micro_progress,
+        )
+    else:
+        r_micro, micro_events = 0.0, []
+    r_smooth = compute_smoothness_reward(prev_action, action, reward_config) if reward_config.uses_smoothness_reward else 0.0
+    r_final = compute_final_reward(obs, terminated, truncated, info, reward_config) if reward_config.uses_final_reward else 0.0
+
     r_total = (
-        reward_config.w_sub * r_sub
+        reward_config.w_env * r_env
+        + reward_config.w_sub * r_sub
         + reward_config.w_prog * (r_prog + r_micro)
         + reward_config.w_smooth * r_smooth
     )
     if terminated or truncated:
         r_total += reward_config.w_final * r_final
-    success = bool(r_final > 0.0)
+
     return {
+        "r_env": float(r_env),
         "r_sub": float(r_sub),
         "r_prog": float(r_prog),
         "r_micro": float(r_micro),

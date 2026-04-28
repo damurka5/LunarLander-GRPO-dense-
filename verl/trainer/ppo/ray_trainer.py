@@ -284,6 +284,12 @@ class RayTrainer(object):
         self.config = config
         self.reward_fn = reward_fn
         self.val_reward_fn = val_reward_fn
+        self.verbose = bool(config.trainer.get('verbose', True))
+        self.progress_bar_enabled = bool(config.trainer.get('progress_bar', True))
+        self.progress_bar_refresh_secs = float(config.trainer.get('progress_bar_refresh_secs', 1.0))
+        self.metric_log_every_n_steps = max(int(config.trainer.get('metric_log_every_n_steps', 1)), 1)
+        self.total_training_steps = None
+        self._validation_call_count = 0
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, 'Currently, only support hybrid engine'
@@ -312,6 +318,73 @@ class RayTrainer(object):
             self.kl_ctrl = core_algos.FixedKLController(kl_coef=0.)
 
         self._create_dataloader()
+
+    def _log(self, *args, force: bool = False, **kwargs):
+        if self.verbose or force:
+            print(*args, **kwargs)
+
+    def _create_progress_bar(self):
+        if not self.progress_bar_enabled or not self.total_training_steps:
+            return None
+        try:
+            from tqdm.auto import tqdm
+        except Exception:
+            self._log("Progress bar requested, but `tqdm` is unavailable.", force=True)
+            return None
+
+        return tqdm(
+            total=int(self.total_training_steps),
+            desc="Training",
+            dynamic_ncols=True,
+            mininterval=max(self.progress_bar_refresh_secs, 0.1),
+            leave=True,
+        )
+
+    def _update_progress_bar(self, progress_bar, completed_steps: int, metrics: dict, epoch: int):
+        if progress_bar is None:
+            return
+
+        progress_bar.n = min(int(completed_steps), int(progress_bar.total or completed_steps))
+        postfix = {
+            'epoch': f'{epoch + 1}/{self.config.trainer.total_epochs}',
+        }
+        if 'train_reward/success_rate' in metrics:
+            postfix['train_s'] = f"{metrics['train_reward/success_rate']:.3f}"
+        if 'val/test_reward/success_rate' in metrics:
+            postfix['val_s'] = f"{metrics['val/test_reward/success_rate']:.3f}"
+        if 'train_reward/mean_total_reward' in metrics:
+            postfix['reward'] = f"{metrics['train_reward/mean_total_reward']:.3f}"
+
+        progress_bar.set_postfix(postfix, refresh=False)
+        progress_bar.refresh()
+
+    def _close_progress_bar(self, progress_bar, final_message: str | None = None):
+        if progress_bar is None:
+            return
+        if final_message:
+            progress_bar.set_description_str(final_message)
+            progress_bar.refresh()
+        progress_bar.close()
+
+    def _should_log_training_metrics(self, completed_steps: int, metrics: dict) -> bool:
+        if completed_steps <= 0:
+            return False
+        if any(str(key).startswith('val/') for key in metrics.keys()):
+            return True
+        if self.total_training_steps is not None and completed_steps >= int(self.total_training_steps):
+            return True
+        return completed_steps % self.metric_log_every_n_steps == 0
+
+    def _should_dump_validation_trajectories(self, validation_index: int, is_final: bool) -> bool:
+        dump_limit = int(self.config.eval.get('dump_num_trajectories', 0))
+        if dump_limit <= 0:
+            return False
+        if is_final and bool(self.config.eval.get('dump_on_final_validation', True)):
+            return True
+        every_n = int(self.config.eval.get('dump_every_n_validations', 1))
+        if every_n <= 0:
+            return False
+        return validation_index % every_n == 0
 
     def _create_dataloader(self):   # next fix
         from torch.utils.data import DataLoader
@@ -360,22 +433,26 @@ class RayTrainer(object):
         assert len(self.train_dataloader) >= 1
         assert len(self.val_dataloader) >= 1
 
-        print(f'Size of train dataloader: {len(self.train_dataloader)}')
-        print(f'Size of val dataloader: {len(self.val_dataloader)}')
+        self._log(f'Size of train dataloader: {len(self.train_dataloader)}')
+        self._log(f'Size of val dataloader: {len(self.val_dataloader)}')
 
         total_training_steps = len(self.train_dataloader) * self.config.trainer.total_epochs
+        self.total_training_steps = total_training_steps
 
         OmegaConf.set_struct(self.config, True)
         with open_dict(self.config):
             self.config.actor_rollout_ref.actor.optim.total_training_steps = total_training_steps
             self.config.critic.optim.total_training_steps = total_training_steps
 
-    def _validate(self, global_steps=0):
+    def _validate(self, global_steps=0, is_final: bool = False):
         reward_tensor_lst = []
         data_source_lst = []
         metric_accumulator = defaultdict(list)
         eval_seed_list = list(self.config.eval.seed_list)
         deterministic_eval = True
+        self._validation_call_count += 1
+        validation_index = self._validation_call_count
+        dump_trajectories = self._should_dump_validation_trajectories(validation_index=validation_index, is_final=is_final)
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
            
@@ -385,11 +462,12 @@ class RayTrainer(object):
                 'recompute_log_prob': False,
                 'do_sample': not deterministic_eval,
                 'validate': True,
+                'validate_dump_trajectories': dump_trajectories,
                 "global_steps":global_steps
             }
 
             test_output_gen_batch = self.actor_rollout_wg.generate_sequences(test_batch)
-            print('validation generation end')
+            self._log('validation generation end')
 
             test_batch = test_batch.union(test_output_gen_batch)
 
@@ -434,6 +512,23 @@ class RayTrainer(object):
         metric_dict['test_meta/eval_seed_list'] = json.dumps(eval_seed_list)
 
         return metric_dict
+
+    def _save_step_checkpoint(self, global_step: int):
+        actor_local_path = os.path.join(self.config.trainer.default_local_dir, 'actor',
+                                        f'global_step_{global_step}')
+        actor_remote_path = None
+        self.actor_rollout_wg.save_checkpoint(actor_local_path, actor_remote_path)
+
+        if self.use_critic:
+            critic_local_path = os.path.join(self.config.trainer.default_local_dir, 'critic',
+                                             f'global_step_{global_step}')
+            critic_remote_path = None
+            self.critic_wg.save_checkpoint(critic_local_path, critic_remote_path)
+        if self.use_rm:
+            prm_local_path = os.path.join(self.config.trainer.default_local_dir, 'prm',
+                                          f'global_step_{global_step}')
+            prm_remote_path = None
+            self.rm_wg.save_checkpoint(prm_local_path, prm_remote_path)
 
     def init_workers(self):
         """Init resource pool and worker group"""
@@ -543,13 +638,15 @@ class RayTrainer(object):
         if self.val_reward_fn is not None and self.config.trainer.get('val_before_train', False):
             val_metrics = self._validate(global_steps=global_steps)
             val_metrics = {f'val/{key}': val for key, val in val_metrics.items()}
-            pprint(f'Initial validation metrics: {val_metrics}')
+            if self.verbose:
+                pprint(f'Initial validation metrics: {val_metrics}')
             logger.log(data=val_metrics, step=global_steps)
             if artifact_logger is not None:
                 artifact_logger.log_metrics(step=global_steps, data=val_metrics)
             if self.config.trainer.get('val_only', False):
                 return
 
+        progress_bar = self._create_progress_bar()
         for epoch in range(self.config.trainer.total_epochs):
             self.train_dataloader.start_new_epoch()
             while True:
@@ -628,9 +725,9 @@ class RayTrainer(object):
                     with Timer(name='acc&trunc_filter', text="{name}: {seconds:.1f} seconds") as timer:
                         filtered_roll_batch = roll_batch
                         if self.config.data.filter_accuracy or self.config.data.filter_truncated:
-                            print(f"before filtering: {len(roll_batch)}")
+                            self._log(f"before filtering: {len(roll_batch)}")
                             filtered_roll_batch = self.filter(roll_batch.batch['acc'].unsqueeze(1), roll_batch, n_samples)
-                            print(f"after filtering: {len(filtered_roll_batch)}")
+                            self._log(f"after filtering: {len(filtered_roll_batch)}")
                     metrics['timing/acc&trunc_filter'] += timer.last
 
                     
@@ -644,7 +741,7 @@ class RayTrainer(object):
                         valid_batch = roll_batch_to_add
                     else:
                         valid_batch = DataProto.concat([valid_batch, roll_batch_to_add])
-                    print(
+                    self._log(
                         f"collected {len(valid_batch)} / {batch_size * n_samples} rollouts and each prompt has {n_samples} responses")
                     
                 if len(valid_batch) < batch_size * n_samples:
@@ -662,7 +759,7 @@ class RayTrainer(object):
                     metrics['train_verify_score_wo_format/' + k] = np.mean(metrics['train_verify_score_wo_format/' + k])
                 
                 batch = valid_batch
-                print(f'rollout batch size: {len(batch)}')
+                self._log(f'rollout batch size: {len(batch)}')
                 
                 if self.use_reference_policy:
                     # compute reference log_prob
@@ -673,7 +770,7 @@ class RayTrainer(object):
 
                 with Timer(name='reward', text="{name}: {seconds:.1f} seconds") as timer:
                     if self.use_rm:
-                        print("Not implement yet")
+                        self._log("Not implement yet", force=True)
                         raise ValueError
                         # batch.meta_info['n_samples'] = n_samples
                         # reward_model_tensor= self.rm_wg.compute_rm_score(batch)
@@ -746,7 +843,7 @@ class RayTrainer(object):
                                 and metrics['train_reward/success_rate'] <= self._last_alignment_snapshot['success_rate']
                             ):
                                 warning_flag = 1.0
-                                print('Warning: shaped reward increased while success rate stayed flat or decreased.')
+                                self._log('Warning: shaped reward increased while success rate stayed flat or decreased.')
                         metrics['diagnostics/reward_hacking_warning'] = warning_flag
                         self._last_alignment_snapshot = {
                             'mean_total_reward': metrics['train_reward/mean_total_reward'],
@@ -754,40 +851,35 @@ class RayTrainer(object):
                         }
                 with Timer(name='logging3', text="{name}: {seconds:.1f} seconds") as timer:
                     # TODO: make a canonical logger that supports various backend
-                    logger.log(data=metrics, step=global_steps)
-                    if artifact_logger is not None:
-                        artifact_logger.log_metrics(step=global_steps, data=metrics)
+                    completed_steps = global_steps + 1
+                    if self._should_log_training_metrics(completed_steps, metrics):
+                        logger.log(data=metrics, step=global_steps)
+                        if artifact_logger is not None:
+                            artifact_logger.log_metrics(step=global_steps, data=metrics)
 
                 if self.config.trainer.save_freq > 0 and (global_steps + 1) % self.config.trainer.save_freq == 0:
-                    actor_local_path = os.path.join(self.config.trainer.default_local_dir, 'actor',
-                                                    f'global_step_{global_steps}')
-                    actor_remote_path = None #if self.config.trainer.default_hdfs_dir is None else os.path.join(
-                        # self.config.trainer.default_hdfs_dir, 'actor')
-                    self.actor_rollout_wg.save_checkpoint(actor_local_path, actor_remote_path)
-
-                    if self.use_critic:
-                        critic_local_path = os.path.join(self.config.trainer.default_local_dir, 'critic',
-                                                         f'global_step_{global_steps}')
-                        critic_remote_path = None #if self.config.trainer.default_hdfs_dir is None else os.path.join(
-                            # self.config.trainer.default_hdfs_dir, 'critic')
-                        self.critic_wg.save_checkpoint(critic_local_path, critic_remote_path)
-                    if self.use_rm:
-                        prm_local_path = os.path.join(self.config.trainer.default_local_dir, 'prm',
-                                                         f'global_step_{global_steps}')
-                        prm_remote_path = None #if self.config.trainer.default_hdfs_dir is None else os.path.join(
-                            # self.config.trainer.default_hdfs_dir, 'critic')
-                        self.rm_wg.save_checkpoint(prm_local_path, prm_remote_path)
+                    self._save_step_checkpoint(global_steps)
 
                 global_steps += 1
+                self._update_progress_bar(progress_bar, global_steps, metrics, epoch)
+
+        final_actor_ckpt = os.path.join(self.config.trainer.default_local_dir, 'actor',
+                                        f'global_step_{global_steps}', 'lunarlander_policy.pt')
+        if not os.path.exists(final_actor_ckpt):
+            self._save_step_checkpoint(global_steps)
 
         # perform validation after training
         if self.val_reward_fn is not None:
-            val_metrics = self._validate(global_steps=global_steps)
+            val_metrics = self._validate(global_steps=global_steps, is_final=True)
             val_metrics = {f'val/{key}': val for key, val in val_metrics.items()}
-            pprint(f'Final validation metrics: {val_metrics}')
+            if self.verbose:
+                pprint(f'Final validation metrics: {val_metrics}')
             logger.log(data=val_metrics, step=global_steps)
             if artifact_logger is not None:
                 artifact_logger.log_metrics(step=global_steps, data=val_metrics)
+            self._update_progress_bar(progress_bar, global_steps, val_metrics, self.config.trainer.total_epochs - 1)
+
+        self._close_progress_bar(progress_bar, final_message="Training complete")
 
     def filter_format(self, reward_tensor, batch, n_samples):
         """
@@ -805,7 +897,7 @@ class RayTrainer(object):
             reward_matrix = reward_tensor.sum(-1).reshape(-1, n_samples)
             acc_tensor = torch.mean(reward_matrix, dim=-1)
             counts = Counter(acc_tensor.tolist())
-            print("Format distribution:", " ".join(f"{k:.2f}:{v}" for k, v in sorted(counts.items())))
+            self._log("Format distribution:", " ".join(f"{k:.2f}:{v}" for k, v in sorted(counts.items())))
 
             acc_mask = (acc_tensor >= 1)
         else:
@@ -822,7 +914,7 @@ class RayTrainer(object):
         # Apply the mask to the batch
         filtered_batch = batch.slice(final_mask)
 
-        print(f"Filtered format batch size: {len(filtered_batch)} (from original size: {len(batch)})")
+        self._log(f"Filtered format batch size: {len(filtered_batch)} (from original size: {len(batch)})")
         
         return filtered_batch
 
@@ -843,7 +935,7 @@ class RayTrainer(object):
             reward_matrix = reward_tensor.sum(-1).reshape(-1, n_samples)
             acc_tensor = torch.mean(reward_matrix, dim=-1)
             counts = Counter(acc_tensor.tolist())
-            print("Accuracy distribution:", " ".join(f"{k:.2f}:{v}" for k, v in sorted(counts.items())))
+            self._log("Accuracy distribution:", " ".join(f"{k:.2f}:{v}" for k, v in sorted(counts.items())))
 
             acc_mask = (acc_tensor >= self.config.data.accuracy_lower_bound) & (
                         acc_tensor <= self.config.data.accuracy_upper_bound)
@@ -868,9 +960,11 @@ class RayTrainer(object):
 
             # Print distribution of truncated vs non-truncated
             truncated_counts = Counter(has_truncated.tolist())
-            print("Truncation distribution:", 
+            self._log(
+                "Truncation distribution:",
                 f"Truncated: {truncated_counts[True] if True in truncated_counts else 0}, "
-                f"Non-truncated: {truncated_counts[False] if False in truncated_counts else 0}")
+                f"Non-truncated: {truncated_counts[False] if False in truncated_counts else 0}",
+            )
             # Keep only prompts where no response was truncated
             trunc_mask = ~has_truncated
         else:
@@ -886,7 +980,7 @@ class RayTrainer(object):
         # Apply the mask to the batch
         filtered_batch = batch.slice(final_mask)
 
-        print(f"Filtered batch size: {len(filtered_batch)} (from original size: {len(batch)})")
+        self._log(f"Filtered batch size: {len(filtered_batch)} (from original size: {len(batch)})")
         return filtered_batch
 
     def add_to_buffer(self, batch, batch_size, n_samples):

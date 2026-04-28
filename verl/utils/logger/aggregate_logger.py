@@ -111,3 +111,32 @@ class LocalLogger:
     def get_log_path(self) -> str:
         """Return the path to the log file."""
         return self.log_path
+
+
+class TensorBoardLogger:
+    """A minimal TensorBoard scalar logger."""
+
+    def __init__(self, log_dir: str = "logs/tensorboard"):
+        os.makedirs(log_dir, exist_ok=True)
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+        except Exception as exc:
+            raise RuntimeError(
+                "TensorBoard logging was requested, but `torch.utils.tensorboard` is unavailable. "
+                "Install `tensorboard` alongside `torch`, or remove `tensorboard` from `trainer.logger`."
+            ) from exc
+
+        self.log_dir = log_dir
+        self.writer = SummaryWriter(log_dir=log_dir)
+
+    def flush(self):
+        if hasattr(self.writer, "flush"):
+            self.writer.flush()
+
+    def log(self, data: Dict[str, Any], step: int) -> None:
+        for key, value in data.items():
+            if isinstance(value, bool):
+                value = int(value)
+            if isinstance(value, numbers.Number):
+                self.writer.add_scalar(key, float(value), step)
+        self.flush()

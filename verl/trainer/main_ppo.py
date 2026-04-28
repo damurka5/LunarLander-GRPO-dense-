@@ -26,7 +26,7 @@ from verl import DataProto
 import torch
 from verl.utils.reward_score import gsm8k, math, countdown, multiply, logic
 from verl.trainer.ppo.ray_trainer import RayTrainer
-from verl.utils.lunarlander_shaped_reward import LunarLanderRewardConfig, PHASE_NAMES
+from verl.utils.lunarlander_shaped_reward import LUNARLANDER_STEP_REWARD_MODES, LunarLanderRewardConfig, PHASE_NAMES
 import warnings
 warnings.filterwarnings("ignore", message="Batch mode enable graph is only supported with num_graph_seeds==1")
 
@@ -94,6 +94,10 @@ def _phase_metrics(data: DataProto) -> dict[str, float]:
         metrics[f'phase_counts/{phase_name.lower()}'] = phase_count
         metrics[f'phase_episode_counts/{phase_name.lower()}'] = float(sum(visit_counts))
         metrics[f'phase_episode_visits/{phase_name.lower()}'] = float(np.mean(visit_counts)) if visit_counts else 0.0
+    if 'approach_visited' in data.batch:
+        metrics['episodes_with_approach'] = float(data.batch['approach_visited'].float().sum().item())
+    else:
+        metrics['episodes_with_approach'] = float(metrics.get('phase_episode_counts/approach', 0.0))
 
     transition_counts = {}
     num_phase_transitions = []
@@ -117,6 +121,24 @@ def _phase_metrics(data: DataProto) -> dict[str, float]:
     return metrics
 
 
+def _phase_stop_metrics(data: DataProto) -> dict[str, float]:
+    if 'phase_stop_triggered' not in data.batch:
+        return {}
+    triggered = data.batch['phase_stop_triggered'].float()
+    step_limit = data.batch.get('stopped_by_phase_step_limit', torch.zeros_like(triggered, dtype=torch.bool)).float()
+    reward_plateau = data.batch.get('stopped_by_phase_reward_plateau', torch.zeros_like(triggered, dtype=torch.bool)).float()
+    stop_phase = data.batch.get('phase_stop_phase', torch.full_like(triggered, -1, dtype=torch.long)).long()
+    metrics = {
+        'phase_stop_rate': float(triggered.mean().item()) if triggered.numel() else 0.0,
+        'episodes_with_phase_stop': float(triggered.sum().item()),
+        'episodes_stopped_by/step_limit': float(step_limit.sum().item()),
+        'episodes_stopped_by/reward_plateau': float(reward_plateau.sum().item()),
+    }
+    for phase_id, phase_name in PHASE_NAMES.items():
+        metrics[f'phase_stop_counts/{phase_name.lower()}'] = float(((stop_phase == phase_id) & (triggered > 0)).float().sum().item())
+    return metrics
+
+
 def _build_step_reward_tensors(data: DataProto, distribution_mode: str) -> dict[str, torch.Tensor]:
     response_shape = data.batch["responses"].shape
     if distribution_mode != "last_token_per_step":
@@ -124,7 +146,7 @@ def _build_step_reward_tensors(data: DataProto, distribution_mode: str) -> dict[
             raise NotImplementedError("uniform_within_step is reserved for a future extension.")
         raise ValueError(f"Unknown reward distribution mode: {distribution_mode}")
 
-    component_names = ["r_sub", "r_prog", "r_micro", "r_smooth", "r_final", "r_total"]
+    component_names = ["r_env", "r_sub", "r_prog", "r_micro", "r_smooth", "r_final", "r_total"]
     reward_tensors = {
         name: torch.zeros(response_shape[0], response_shape[1] * response_shape[2], dtype=torch.float32, device=data.batch["responses"].device)
         for name in component_names
@@ -177,25 +199,36 @@ class RobRewardManager():
             terminated = data.batch.get('terminated', finish_step.gt(0)).float()
             truncated = data.batch.get('truncated', torch.zeros_like(success, dtype=torch.bool)).float()
             episode_total = data.batch['r_total'].sum(dim=1)
+            episode_r_env = data.batch.get('r_env', torch.zeros_like(data.batch['r_total'])).sum(dim=1)
             episode_r_sub = data.batch['r_sub'].sum(dim=1)
             episode_r_prog = data.batch['r_prog'].sum(dim=1)
             episode_r_micro = data.batch.get('r_micro', torch.zeros_like(data.batch['r_prog'])).sum(dim=1)
             episode_r_smooth = data.batch['r_smooth'].sum(dim=1)
             episode_r_final = data.batch['r_final'].sum(dim=1)
             reward_cfg = LunarLanderRewardConfig.from_config(self.config)
+            weighted_r_env = reward_cfg.w_env * episode_r_env
             weighted_r_sub = reward_cfg.w_sub * episode_r_sub
             weighted_r_prog = reward_cfg.w_prog * episode_r_prog
             weighted_r_micro = reward_cfg.w_prog * episode_r_micro
             weighted_r_smooth = reward_cfg.w_smooth * episode_r_smooth
             weighted_r_final = reward_cfg.w_final * episode_r_final
-            contribution_denom = weighted_r_sub.abs() + weighted_r_prog.abs() + weighted_r_micro.abs() + weighted_r_smooth.abs() + weighted_r_final.abs()
+            contribution_denom = (
+                weighted_r_env.abs()
+                + weighted_r_sub.abs()
+                + weighted_r_prog.abs()
+                + weighted_r_micro.abs()
+                + weighted_r_smooth.abs()
+                + weighted_r_final.abs()
+            )
             reward_metrics.update({
                 'mean_total_reward': float(episode_total.mean().item()),
+                'mean_r_env': float(episode_r_env.mean().item()),
                 'mean_r_sub': float(episode_r_sub.mean().item()),
                 'mean_r_prog': float(episode_r_prog.mean().item()),
                 'mean_r_micro': float(episode_r_micro.mean().item()),
                 'mean_r_smooth': float(episode_r_smooth.mean().item()),
                 'mean_r_final': float(episode_r_final.mean().item()),
+                'mean_weighted_r_env': float(weighted_r_env.mean().item()),
                 'mean_weighted_r_sub': float(weighted_r_sub.mean().item()),
                 'mean_weighted_r_prog': float(weighted_r_prog.mean().item()),
                 'mean_weighted_r_micro': float(weighted_r_micro.mean().item()),
@@ -218,13 +251,13 @@ class RobRewardManager():
                 'corr_r_prog_success': _safe_correlation(episode_r_prog, success),
                 'corr_r_micro_success': _safe_correlation(episode_r_micro, success),
                 'corr_r_smooth_success': _safe_correlation(episode_r_smooth, success),
+                'share_abs_weighted_r_env': _component_share(weighted_r_env, contribution_denom),
                 'share_abs_weighted_r_sub': _component_share(weighted_r_sub, contribution_denom),
                 'share_abs_weighted_r_prog': _component_share(weighted_r_prog, contribution_denom),
                 'share_abs_weighted_r_micro': _component_share(weighted_r_micro, contribution_denom),
                 'share_abs_weighted_r_smooth': _component_share(weighted_r_smooth, contribution_denom),
                 'share_abs_weighted_r_final': _component_share(weighted_r_final, contribution_denom),
                 'episodes_with_approach': float(data.batch.get('approach_visited', torch.zeros_like(success, dtype=torch.bool)).float().sum().item()),
-                'episodes_with_micro_progress/enter_x_corridor_070': float(data.batch.get('received_x_corridor_070', torch.zeros_like(success, dtype=torch.bool)).float().sum().item()),
                 'episodes_with_micro_progress/enter_x_corridor_050': float(data.batch.get('received_x_corridor_050', torch.zeros_like(success, dtype=torch.bool)).float().sum().item()),
                 'episodes_with_micro_progress/enter_x_corridor_035': float(data.batch.get('received_x_corridor_035', torch.zeros_like(success, dtype=torch.bool)).float().sum().item()),
             })
@@ -237,6 +270,7 @@ class RobRewardManager():
                     continue
                 reward_metrics.update({
                     f'{prefix}/mean_total_reward': _safe_mean(episode_total[mask]),
+                    f'{prefix}/mean_weighted_r_env': _safe_mean(weighted_r_env[mask]),
                     f'{prefix}/mean_weighted_r_sub': _safe_mean(weighted_r_sub[mask]),
                     f'{prefix}/mean_weighted_r_prog': _safe_mean(weighted_r_prog[mask]),
                     f'{prefix}/mean_weighted_r_micro': _safe_mean(weighted_r_micro[mask]),
@@ -244,6 +278,7 @@ class RobRewardManager():
                     f'{prefix}/mean_weighted_r_final': _safe_mean(weighted_r_final[mask]),
                     f'{prefix}/mean_num_action_switches': _safe_mean(data.batch.get('num_action_switches', torch.zeros_like(finish_step)).float()[mask]),
                     f'{prefix}/mean_fuel_proxy': _safe_mean(data.batch.get('fuel_proxy', torch.zeros_like(success)).float()[mask]),
+                    f'{prefix}/share_abs_weighted_r_env': _component_share(weighted_r_env[mask], contribution_denom[mask]),
                     f'{prefix}/share_abs_weighted_r_sub': _component_share(weighted_r_sub[mask], contribution_denom[mask]),
                     f'{prefix}/share_abs_weighted_r_prog': _component_share(weighted_r_prog[mask], contribution_denom[mask]),
                     f'{prefix}/share_abs_weighted_r_micro': _component_share(weighted_r_micro[mask], contribution_denom[mask]),
@@ -252,6 +287,7 @@ class RobRewardManager():
                 })
 
             reward_metrics.update(_phase_metrics(data))
+            reward_metrics.update(_phase_stop_metrics(data))
 
         return score, reward_metrics, format_metrics, reward_format_metrics
 
@@ -265,7 +301,7 @@ class RobRewardManager():
         reward_tensor = reward_tensor.reshape((reward_tensor.shape[0], -1))
 
         reward_mode = self.config.get('reward', {}).get('mode', 'terminal_only')
-        if 'r_total' in data.batch.keys() and reward_mode == 'lunarlander_shaped':
+        if 'r_total' in data.batch.keys() and reward_mode in LUNARLANDER_STEP_REWARD_MODES:
             reward_tensor_dict = _build_step_reward_tensors(
                 data=data,
                 distribution_mode=self.config.reward.get('distribution_mode', 'last_token_per_step'),
@@ -293,7 +329,7 @@ class RobRewardManager():
         #     if self.config.reward_model.rm_coef!=0:
         #         reward_tensor += self.config.reward_model.rm_coef * reward_tensor_dict['rm_scores']
 
-        if reward_mode == 'lunarlander_shaped' and 'all' in reward_tensor_dict:
+        if reward_mode in LUNARLANDER_STEP_REWARD_MODES and 'all' in reward_tensor_dict:
             reward_tensor += reward_tensor_dict['all']
             reward_metrics['verifier'] = float(reward_tensor_dict['gt_scores'].sum(dim=1).mean().item())
         elif self.config.verifier.reward_coef!=0:
@@ -313,12 +349,16 @@ import hydra
 def main(config):
     if not ray.is_initialized():
         # this is for local ray cluster
+        log_to_driver = bool(config.trainer.get("ray_log_to_driver", True))
         if os.path.isfile(str(config.trainer.runtime_env)):
             with open(str(config.trainer.runtime_env), 'r') as f:
                 runtime_env = json.load(f)
-            ray.init(runtime_env=runtime_env)
+            ray.init(runtime_env=runtime_env, log_to_driver=log_to_driver)
         else:
-            ray.init(runtime_env={'env_vars': {'TOKENIZERS_PARALLELISM': 'true', 'NCCL_DEBUG': 'WARN'}})
+            ray.init(
+                runtime_env={'env_vars': {'TOKENIZERS_PARALLELISM': 'true', 'NCCL_DEBUG': 'WARN'}},
+                log_to_driver=log_to_driver,
+            )
 
     ray.get(main_task.remote(config))
 
@@ -331,7 +371,8 @@ def main_task(config):
     # print initial config
     from pprint import pprint
     from omegaconf import OmegaConf
-    pprint(OmegaConf.to_container(config, resolve=True))  # resolve=True will eval symbol values
+    if bool(config.trainer.get("print_config", True)):
+        pprint(OmegaConf.to_container(config, resolve=True))  # resolve=True will eval symbol values
     OmegaConf.resolve(config)
 
     is_lunarlander = config.data.task_suite_name == 'lunarlander'
@@ -341,6 +382,8 @@ def main_task(config):
             config.actor_rollout_ref.reward = config.reward
             config.actor_rollout_ref.eval = config.eval
             config.actor_rollout_ref.audit = config.audit
+            config.actor_rollout_ref.phase_curriculum = config.phase_curriculum
+            config.actor_rollout_ref.comparison = config.comparison
             config.actor_rollout_ref.audit.output_dir = config.trainer.default_local_dir
 
     if is_lunarlander:

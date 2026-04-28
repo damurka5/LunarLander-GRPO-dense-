@@ -21,6 +21,32 @@ def _base_config():
     )
 
 
+def _step_reward_proto():
+    return DataProto.from_dict(
+        tensors={
+            "responses": torch.zeros((1, 4, 1), dtype=torch.long),
+            "finish_step": torch.tensor([4], dtype=torch.long),
+            "complete": torch.tensor([False]),
+            "success": torch.tensor([False]),
+            "step_token_ends": torch.tensor([[0, 1, 2, 3]], dtype=torch.long),
+            "r_env": torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.float32),
+            "r_sub": torch.tensor([[0.1, 0.0, 0.0, 0.0]], dtype=torch.float32),
+            "r_prog": torch.tensor([[0.0, 0.5, 0.0, 0.0]], dtype=torch.float32),
+            "r_micro": torch.zeros((1, 4), dtype=torch.float32),
+            "r_smooth": torch.zeros((1, 4), dtype=torch.float32),
+            "r_final": torch.tensor([[0.0, 0.0, 0.0, 1.0]], dtype=torch.float32),
+            "r_total": torch.tensor([[1.0, 2.5, 3.0, 5.0]], dtype=torch.float32),
+            "crash": torch.tensor([True]),
+            "episode_length": torch.tensor([4]),
+            "num_action_switches": torch.tensor([0]),
+            "final_x": torch.tensor([0.0]),
+            "final_vx": torch.tensor([0.0]),
+            "final_vy": torch.tensor([0.0]),
+            "final_theta": torch.tensor([0.0]),
+        }
+    )
+
+
 def test_legacy_mode_keeps_final_token_reward_placement():
     config = _base_config()
     manager = RobRewardManager(num_examine=0, config=config)
@@ -48,6 +74,7 @@ def test_shaped_mode_maps_per_step_rewards_to_step_token_ends():
             "complete": torch.tensor([True]),
             "success": torch.tensor([True]),
             "step_token_ends": torch.tensor([[0, 1, 2, 3]], dtype=torch.long),
+            "r_env": torch.tensor([[0.0, 0.0, 0.0, 0.0]], dtype=torch.float32),
             "r_sub": torch.tensor([[0.1, 0.2, 0.3, 0.0]], dtype=torch.float32),
             "r_prog": torch.tensor([[0.0, 0.25, 0.0, 0.0]], dtype=torch.float32),
             "r_micro": torch.tensor([[0.0, 0.05, 0.0, 0.0]], dtype=torch.float32),
@@ -71,6 +98,30 @@ def test_shaped_mode_maps_per_step_rewards_to_step_token_ends():
     assert metrics["terminated_rate"] == 1.0
 
 
+def test_env_mode_optimizes_full_step_reward_tensor():
+    config = _base_config()
+    config.reward.mode = "lunarlander_env"
+    proto = _step_reward_proto()
+    manager = RobRewardManager(num_examine=0, config=config)
+    reward_tensors, metrics = manager(proto)
+    expected = torch.tensor([1.0, 2.5, 3.0, 5.0])
+    assert torch.allclose(reward_tensors["all"][0], expected)
+    assert metrics["reward_all"] == expected.sum().item()
+    assert reward_tensors["gt_scores"][0, 3].item() == 1.0
+
+
+def test_phase_sparse_mode_optimizes_full_step_reward_tensor():
+    config = _base_config()
+    config.reward.mode = "lunarlander_phase_sparse"
+    proto = _step_reward_proto()
+    manager = RobRewardManager(num_examine=0, config=config)
+    reward_tensors, metrics = manager(proto)
+    expected = torch.tensor([1.0, 2.5, 3.0, 5.0])
+    assert torch.allclose(reward_tensors["all"][0], expected)
+    assert metrics["reward_all"] == expected.sum().item()
+    assert reward_tensors["gt_scores"][0, 3].item() == 1.0
+
+
 def test_shaped_reward_smoke_path_keeps_advantage_shapes():
     config = _base_config()
     config.reward.mode = "lunarlander_shaped"
@@ -82,6 +133,7 @@ def test_shaped_reward_smoke_path_keeps_advantage_shapes():
             "complete": torch.tensor([True, False]),
             "success": torch.tensor([True, False]),
             "step_token_ends": torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=torch.long),
+            "r_env": torch.zeros((2, 4), dtype=torch.float32),
             "r_sub": torch.tensor([[0.1, 0.2, 0.3, 0.1], [0.0, 0.1, 0.0, 0.1]], dtype=torch.float32),
             "r_prog": torch.tensor([[0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0]], dtype=torch.float32),
             "r_micro": torch.tensor([[0.0, 0.05, 0.0, 0.0], [0.0, 0.0, 0.08, 0.0]], dtype=torch.float32),
@@ -96,7 +148,6 @@ def test_shaped_reward_smoke_path_keeps_advantage_shapes():
             "final_vx": torch.tensor([0.0, 0.5]),
             "final_vy": torch.tensor([0.0, 0.5]),
             "final_theta": torch.tensor([0.0, 0.5]),
-            "received_x_corridor_070": torch.tensor([True, True]),
             "received_x_corridor_050": torch.tensor([True, True]),
             "received_x_corridor_035": torch.tensor([False, True]),
             "approach_visited": torch.tensor([True, True]),
@@ -131,6 +182,7 @@ def test_terminated_rate_uses_explicit_episode_flag_when_present():
             "terminated": torch.tensor([True, False]),
             "truncated": torch.tensor([False, True]),
             "step_token_ends": torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=torch.long),
+            "r_env": torch.zeros((2, 4), dtype=torch.float32),
             "r_sub": torch.zeros((2, 4), dtype=torch.float32),
             "r_prog": torch.zeros((2, 4), dtype=torch.float32),
             "r_micro": torch.zeros((2, 4), dtype=torch.float32),

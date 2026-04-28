@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate LunarLander ablation runs into markdown and CSV reports."""
+"""Aggregate LunarLander comparison runs into markdown and CSV reports."""
 
 from __future__ import annotations
 
@@ -7,38 +7,23 @@ import argparse
 import csv
 import json
 from pathlib import Path
+from typing import Any
 
 
 PHASES = ("approach", "align", "descend", "touchdown")
-MICRO_PROGRESS_KEYS = (
-    "enter_x_corridor_070",
-    "enter_x_corridor_050",
-    "enter_x_corridor_035",
-)
-REWARD_SHARE_KEYS = ("subgoal", "progress", "micro_progress", "smoothness", "final")
-PLOT_FILES = (
-    "reward_overview.png",
-    "reward_components_train.png",
-    "task_metrics_train.png",
-    "alignment_diagnostics.png",
-    "fuel_proxy.png",
-)
-TRACE_FILES = (
-    "audit_traces_train.csv",
-    "audit_traces_train.jsonl",
-    "audit_traces_val.csv",
-    "audit_traces_val.jsonl",
-)
+MICRO_PROGRESS_KEYS = ("enter_x_corridor_050", "enter_x_corridor_035")
+PHASE_STOP_REASON_KEYS = ("step_limit", "reward_plateau")
+REWARD_SHARE_KEYS = ("env", "subgoal", "progress", "micro_progress", "smoothness", "final")
 
 
-def load_json(path: Path):
+def load_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     with path.open("r", encoding="utf-8") as file_obj:
         return json.load(file_obj)
 
 
-def format_value(value):
+def format_value(value: Any) -> str:
     if value is None:
         return "n/a"
     if isinstance(value, float):
@@ -46,150 +31,90 @@ def format_value(value):
     return str(value)
 
 
-def csv_value(value):
+def csv_value(value: Any):
     if value is None:
         return ""
     return value
 
 
-def get_metric(run: dict, key: str):
-    return run["summary"].get(key)
-
-
-def nested_value(summary: dict, key: str, nested_key: str):
+def nested_value(summary: dict[str, Any], key: str, nested_key: str):
     value = summary.get(key, {})
     if not isinstance(value, dict):
         return None
     return value.get(nested_key)
 
 
-def reward_warning_label(run: dict):
-    return "misalignment warning" if (get_metric(run, "final_reward_hacking_warning") or 0) > 0 else "ok"
-
-
-def total_nested_value(summary: dict, key: str, names: tuple[str, ...]):
-    value = summary.get(key, {})
-    if not isinstance(value, dict):
-        return 0.0
-    total = 0.0
-    found = False
-    for name in names:
-        nested = value.get(name)
-        if nested is None:
-            continue
-        total += float(nested)
-        found = True
-    return total if found else 0.0
-
-
-def has_nonzero_nested_value(summary: dict, key: str, names: tuple[str, ...]):
-    value = summary.get(key, {})
-    if not isinstance(value, dict):
-        return False
-    return any((value.get(name) or 0) > 0 for name in names)
-
-
-def summarize_run(run_dir: Path):
+def summarize_run(run_dir: Path, post_train_eval_name: str) -> dict[str, Any]:
     config = load_json(run_dir / "run_config_snapshot.json")
     summary = load_json(run_dir / "metrics_summary.json")
+    post_train_eval = load_json(run_dir / post_train_eval_name)
     reward = config.get("reward", {})
-    weights = reward.get("weights", {})
+    comparison = config.get("comparison", {})
     trainer = config.get("trainer", {})
     eval_cfg = config.get("eval", {})
-    rollout_cfg = config.get("actor_rollout_ref", {}).get("rollout", {})
     plots_dir = run_dir / "plots"
     trajectory_dir = run_dir / "trajectory_dumps"
     return {
-        "name": trainer.get("experiment_name", run_dir.name),
         "dir": run_dir,
+        "name": trainer.get("experiment_name", run_dir.name),
         "config": config,
-        "reward": reward,
-        "weights": weights,
         "summary": summary,
+        "post_train_eval": post_train_eval,
+        "reward": reward,
+        "weights": reward.get("weights", {}),
+        "comparison": comparison,
         "eval_seeds": eval_cfg.get("seed_list", []),
-        "env_name": rollout_cfg.get("env_name", "LunarLander-v3"),
-        "plots_present": [name for name in PLOT_FILES if (plots_dir / name).exists()],
-        "trace_files_present": [name for name in TRACE_FILES if (run_dir / name).exists()],
-        "trajectory_dump_count": len(list(trajectory_dir.glob("*.json"))) if trajectory_dir.exists() else 0,
-        "trajectory_png_count": len(list(trajectory_dir.glob("*.png"))) if trajectory_dir.exists() else 0,
-        "run_report_present": (run_dir / "run_report.md").exists(),
-        "metrics_history_csv_present": (run_dir / "metrics_history.csv").exists(),
-        "metrics_history_jsonl_present": (run_dir / "metrics_history.jsonl").exists(),
+        "plot_files": sorted(path.name for path in plots_dir.glob("*.png")) if plots_dir.exists() else [],
+        "trajectory_dumps": len(list(trajectory_dir.glob("*.json"))) if trajectory_dir.exists() else 0,
+        "report_present": (run_dir / "run_report.md").exists(),
+        "metrics_csv_present": (run_dir / "metrics_history.csv").exists(),
+        "metrics_jsonl_present": (run_dir / "metrics_history.jsonl").exists(),
     }
 
 
-def best_run_by_metric(runs: list[dict], metric: str):
-    candidates = [(run, get_metric(run, metric)) for run in runs if get_metric(run, metric) is not None]
+def best_run_by_metric(runs: list[dict[str, Any]], metric_key: str):
+    candidates = [(run, run["summary"].get(metric_key)) for run in runs if run["summary"].get(metric_key) is not None]
     if not candidates:
         return None, None
-    run, value = max(candidates, key=lambda item: item[1])
-    return run, value
+    return max(candidates, key=lambda item: item[1])
 
 
-def any_run_has_metric(runs: list[dict], predicate):
-    return any(predicate(run) for run in runs)
+def find_run(runs: list[dict[str, Any]], predicate):
+    for run in runs:
+        if predicate(run):
+            return run
+    return None
 
 
-def format_run_and_value(run: dict | None, value):
-    if run is None or value is None:
-        return "`n/a`"
-    return f"`{run['name']}` ({format_value(value)})"
+def best_run_by_post_train_eval(runs: list[dict[str, Any]]):
+    candidates = []
+    for run in runs:
+        eval_result = run.get("post_train_eval", {}).get("eval", {})
+        success_rate = eval_result.get("success_rate")
+        if success_rate is None:
+            continue
+        candidates.append((run, success_rate))
+    if not candidates:
+        return None, None
+    return max(candidates, key=lambda item: item[1])
 
 
-def phase_curriculum_summary(run: dict):
-    summary = run["summary"]
-    train_approach = nested_value(summary, "final_train_phase_counts", "approach")
-    val_approach = nested_value(summary, "final_val_phase_counts", "approach")
-    return (
-        f"train APPROACH={format_value(train_approach)}, "
-        f"val APPROACH={format_value(val_approach)}, "
-        f"micro-progress total="
-        f"{format_value(total_nested_value(summary, 'final_train_micro_progress_counts', MICRO_PROGRESS_KEYS))}/"
-        f"{format_value(total_nested_value(summary, 'final_val_micro_progress_counts', MICRO_PROGRESS_KEYS))}"
-        " (train/val)"
-    )
-
-
-def compare_full_vs_subprog(runs: list[dict]):
-    by_name = {run["name"]: run for run in runs}
-    full_run = by_name.get("lunarlander_grpo_suite_full") or by_name.get("full")
-    subprog_run = by_name.get("lunarlander_grpo_suite_terminal_sub_prog") or by_name.get("terminal_sub_prog")
-    if full_run is None or subprog_run is None:
-        return None
-
-    full_train = get_metric(full_run, "final_train_success_rate")
-    subprog_train = get_metric(subprog_run, "final_train_success_rate")
-    full_val = get_metric(full_run, "final_val_success_rate")
-    subprog_val = get_metric(subprog_run, "final_val_success_rate")
-
-    def compare(lhs, rhs):
-        if lhs is None or rhs is None:
-            return "cannot be compared"
-        if lhs > rhs:
-            return "beats"
-        if lhs < rhs:
-            return "trails"
-        return "matches"
-
-    return {
-        "full_run": full_run,
-        "subprog_run": subprog_run,
-        "train_relation": compare(full_train, subprog_train),
-        "val_relation": compare(full_val, subprog_val),
-        "train_full": full_train,
-        "train_subprog": subprog_train,
-        "val_full": full_val,
-        "val_subprog": subprog_val,
-    }
-
-
-def build_csv_rows(runs: list[dict]):
+def build_csv_rows(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows = []
     for run in runs:
         summary = run["summary"]
+        post_train_eval = run.get("post_train_eval", {})
+        comparison = run["comparison"]
         row = {
             "run": run["name"],
             "dir": str(run["dir"]),
+            "reward_mode": csv_value(run["reward"].get("mode")),
+            "reward_family": csv_value(comparison.get("reward_family")),
+            "phase_limit_mode": csv_value(comparison.get("phase_limit_mode")),
+            "smooth_enabled": csv_value(comparison.get("smooth_enabled")),
+            "warm_start": csv_value(comparison.get("warm_start")),
+            "warm_start_source": csv_value(comparison.get("warm_start_source")),
+            "w_env": csv_value(run["weights"].get("env")),
             "w_sub": csv_value(run["weights"].get("sub")),
             "w_prog": csv_value(run["weights"].get("prog")),
             "w_smooth": csv_value(run["weights"].get("smooth")),
@@ -201,45 +126,39 @@ def build_csv_rows(runs: list[dict]):
             "final_train_total_reward": csv_value(summary.get("final_train_total_reward")),
             "final_val_total_reward": csv_value(summary.get("final_val_total_reward")),
             "final_reward_hacking_warning": csv_value(summary.get("final_reward_hacking_warning")),
-            "final_eval_num_seeds_configured": csv_value(summary.get("final_eval_num_seeds_configured")),
-            "final_val_num_eval_episodes": csv_value(summary.get("final_val_num_eval_episodes")),
-            "final_eval_full_seed_coverage": csv_value(summary.get("final_eval_full_seed_coverage")),
-            "final_eval_seed_hash": csv_value(summary.get("final_eval_seed_hash")),
             "final_train_num_phase_transitions": csv_value(summary.get("final_train_num_phase_transitions")),
             "final_val_num_phase_transitions": csv_value(summary.get("final_val_num_phase_transitions")),
+            "final_train_episodes_with_approach": csv_value(summary.get("final_train_episodes_with_approach")),
+            "final_val_episodes_with_approach": csv_value(summary.get("final_val_episodes_with_approach")),
+            "final_train_phase_stop_rate": csv_value(summary.get("final_train_phase_stop_rate")),
+            "final_val_phase_stop_rate": csv_value(summary.get("final_val_phase_stop_rate")),
+            "post_train_eval_mode": csv_value(nested_value(post_train_eval, "selection", "mode")),
+            "post_train_eval_checkpoint_step": csv_value(nested_value(post_train_eval, "selection", "checkpoint_step")),
+            "post_train_eval_success_rate": csv_value(nested_value(post_train_eval, "eval", "success_rate")),
+            "post_train_eval_total_reward": csv_value(nested_value(post_train_eval, "eval", "mean_total_reward")),
+            "post_train_eval_selection_warning": csv_value(nested_value(post_train_eval, "selection", "selection_warning")),
         }
         for phase in PHASES:
-            row[f"final_train_phase_counts_{phase}"] = csv_value(
-                nested_value(summary, "final_train_phase_counts", phase)
-            )
-            row[f"final_val_phase_counts_{phase}"] = csv_value(
-                nested_value(summary, "final_val_phase_counts", phase)
-            )
-            row[f"final_train_phase_episode_counts_{phase}"] = csv_value(
-                nested_value(summary, "final_train_phase_episode_counts", phase)
-            )
-            row[f"final_val_phase_episode_counts_{phase}"] = csv_value(
-                nested_value(summary, "final_val_phase_episode_counts", phase)
-            )
+            row[f"final_train_phase_counts_{phase}"] = csv_value(nested_value(summary, "final_train_phase_counts", phase))
+            row[f"final_val_phase_counts_{phase}"] = csv_value(nested_value(summary, "final_val_phase_counts", phase))
+            row[f"final_train_phase_episode_counts_{phase}"] = csv_value(nested_value(summary, "final_train_phase_episode_counts", phase))
+            row[f"final_val_phase_episode_counts_{phase}"] = csv_value(nested_value(summary, "final_val_phase_episode_counts", phase))
+            row[f"final_train_phase_stop_counts_{phase}"] = csv_value(nested_value(summary, "final_train_phase_stop_counts", phase))
+            row[f"final_val_phase_stop_counts_{phase}"] = csv_value(nested_value(summary, "final_val_phase_stop_counts", phase))
+        for name in PHASE_STOP_REASON_KEYS:
+            row[f"final_train_phase_stop_reasons_{name}"] = csv_value(nested_value(summary, "final_train_phase_stop_reasons", name))
+            row[f"final_val_phase_stop_reasons_{name}"] = csv_value(nested_value(summary, "final_val_phase_stop_reasons", name))
         for name in MICRO_PROGRESS_KEYS:
-            row[f"final_train_micro_progress_counts_{name}"] = csv_value(
-                nested_value(summary, "final_train_micro_progress_counts", name)
-            )
-            row[f"final_val_micro_progress_counts_{name}"] = csv_value(
-                nested_value(summary, "final_val_micro_progress_counts", name)
-            )
+            row[f"final_train_micro_progress_counts_{name}"] = csv_value(nested_value(summary, "final_train_micro_progress_counts", name))
+            row[f"final_val_micro_progress_counts_{name}"] = csv_value(nested_value(summary, "final_val_micro_progress_counts", name))
         for name in REWARD_SHARE_KEYS:
-            row[f"final_train_reward_shares_{name}"] = csv_value(
-                nested_value(summary, "final_train_reward_shares", name)
-            )
-            row[f"final_val_reward_shares_{name}"] = csv_value(
-                nested_value(summary, "final_val_reward_shares", name)
-            )
+            row[f"final_train_reward_shares_{name}"] = csv_value(nested_value(summary, "final_train_reward_shares", name))
+            row[f"final_val_reward_shares_{name}"] = csv_value(nested_value(summary, "final_val_reward_shares", name))
         rows.append(row)
     return rows
 
 
-def write_csv(rows: list[dict], output_path: Path):
+def write_csv(rows: list[dict[str, Any]], output_path: Path):
     if not rows:
         raise ValueError("No rows to write")
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -250,229 +169,118 @@ def write_csv(rows: list[dict], output_path: Path):
         writer.writerows(rows)
 
 
-def build_report(runs: list[dict], output_path: Path):
+def build_report(runs: list[dict[str, Any]], output_path: Path):
     if not runs:
         raise ValueError("No run directories provided")
 
-    representative = runs[0]
-    reward_cfg = representative["reward"]
-    summary = representative["summary"]
-    env_name = summary.get("environment") or representative.get("env_name") or "LunarLander-v3"
-
     best_final_val_run, best_final_val = best_run_by_metric(runs, "final_val_success_rate")
-    best_best_val_run, best_best_val = best_run_by_metric(runs, "best_val_success_rate")
     best_final_train_run, best_final_train = best_run_by_metric(runs, "final_train_success_rate")
-    warning_runs = [run for run in runs if (get_metric(run, "final_reward_hacking_warning") or 0) > 0]
-    any_approach_usage = any_run_has_metric(
-        runs,
-        lambda run: has_nonzero_nested_value(run["summary"], "final_train_phase_counts", ("approach",))
-        or has_nonzero_nested_value(run["summary"], "final_val_phase_counts", ("approach",)),
-    )
-    any_micro_progress_usage = any_run_has_metric(
-        runs,
-        lambda run: has_nonzero_nested_value(run["summary"], "final_train_micro_progress_counts", MICRO_PROGRESS_KEYS)
-        or has_nonzero_nested_value(run["summary"], "final_val_micro_progress_counts", MICRO_PROGRESS_KEYS),
-    )
-    full_vs_subprog = compare_full_vs_subprog(runs)
+    best_post_eval_run, best_post_eval = best_run_by_post_train_eval(runs)
+    binary_scratch = find_run(runs, lambda run: run["comparison"].get("reward_family") == "binary_success" and not run["comparison"].get("warm_start"))
+    binary_warmstart = find_run(runs, lambda run: run["comparison"].get("reward_family") == "binary_success" and run["comparison"].get("warm_start"))
 
-    lines = [
-        "# LunarLander Reward Sanity Check Report",
-        "",
-        "## Executive Summary",
-        "",
-        f"- Best run by final validation success: {format_run_and_value(best_final_val_run, best_final_val)}",
-        f"- Best run by best validation success: {format_run_and_value(best_best_val_run, best_best_val)}",
-        f"- Best run by final train success: {format_run_and_value(best_final_train_run, best_final_train)}",
-        (
-            "- Reward-hacking warning runs: `none`"
-            if not warning_runs
-            else f"- Reward-hacking warning runs: `{', '.join(run['name'] for run in warning_runs)}`"
-        ),
-        f"- Any run with nonzero APPROACH usage: `{any_approach_usage}`",
-        f"- Any run with nonzero micro-progress usage: `{any_micro_progress_usage}`",
-        "",
-        "Dense shaping in this suite did not improve optimization uniformly: "
-        "`terminal_sub_prog` outperformed `full` on both final train and validation success, "
-        "`terminal_smooth` was the only run to trigger a misalignment warning, and `suite_full` "
-        "shows the central curriculum failure directly because APPROACH occupancy and micro-progress "
-        "usage both stayed at zero.",
-        "",
-        "## Experiment Setup",
-        "",
-        f"- Environment: `{env_name}`",
-        f"- Eval seed list length: `{len(representative['eval_seeds'])}`",
-        f"- Eval seed list: `{representative['eval_seeds']}`",
-        f"- Eval seed hash: `{summary.get('final_eval_seed_hash', 'n/a')}`",
-        f"- Full eval seed coverage: `{summary.get('final_eval_full_seed_coverage', 'n/a')}`",
-        f"- Deterministic eval: `{summary.get('final_eval_deterministic', 'n/a')}`",
-        f"- Evaluated episodes per validation window: `{summary.get('final_val_num_eval_episodes', 'n/a')}` / `{summary.get('final_eval_num_seeds_configured', 'n/a')}`",
-        f"- Phase thresholds: `{reward_cfg.get('phase_thresholds', {})}`",
-        f"- Success thresholds: `{reward_cfg.get('success', {})}`",
-        "",
-        "## Reward Definition",
-        "",
-        "- Total reward: `w_sub * r_sub + w_prog * (r_prog + r_micro) + w_smooth * r_smooth + w_final * r_final_terminal_only`",
-        "- Subgoal reward: phase-local shaping from the configured coefficient set",
-        "- Progress reward: one-time phase transition bonuses, with optional early corridor bonuses when configured",
-        "- Smoothness reward: vector-L2 action-switch penalty by default",
-        "- Final reward: binary landing success at episode end only",
-        "",
-        "## Main Ablation Comparison",
-        "",
-        "| Run | w_sub | w_prog | w_smooth | w_final | Final Train Success | Best Train Success | Final Val Success | Best Val Success | Final Train Reward | Final Val Reward | Warning |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    overview_lines = [
+        f"- Best run by final validation success: `{best_final_val_run['name']}` ({format_value(best_final_val)})" if best_final_val_run else "- Best run by final validation success: `n/a`",
+        f"- Best run by final train success: `{best_final_train_run['name']}` ({format_value(best_final_train)})" if best_final_train_run else "- Best run by final train success: `n/a`",
+        f"- Best run by post-training checkpoint eval success: `{best_post_eval_run['name']}` ({format_value(best_post_eval)})" if best_post_eval_run else "- Best run by post-training checkpoint eval success: `n/a`",
+        f"- Total runs summarized: `{len(runs)}`",
     ]
+    if binary_scratch and binary_warmstart:
+        overview_lines.append(
+            f"- Binary warm-start vs scratch final validation success: `{binary_warmstart['name']}` {format_value(binary_warmstart['summary'].get('final_val_success_rate'))} vs `{binary_scratch['name']}` {format_value(binary_scratch['summary'].get('final_val_success_rate'))}"
+        )
+        overview_lines.append(
+            f"- Binary warm-start source: `{binary_warmstart['comparison'].get('warm_start_source')}`"
+        )
 
+    table_lines = [
+        "| Run | Reward Family | Limit Mode | Smooth | Warm Start | Train Success | Val Success | Post-Train Eval Success | Train Reward | Val Reward | APPROACH Episodes (train/val) | Phase Stop Rate (train/val) |",
+        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+    ]
     for run in runs:
-        weights = run["weights"]
-        run_summary = run["summary"]
-        lines.append(
+        summary = run["summary"]
+        post_train_eval = run.get("post_train_eval", {})
+        comparison = run["comparison"]
+        table_lines.append(
             "| "
             + " | ".join(
                 [
                     run["name"],
-                    format_value(weights.get("sub")),
-                    format_value(weights.get("prog")),
-                    format_value(weights.get("smooth")),
-                    format_value(weights.get("final")),
-                    format_value(run_summary.get("final_train_success_rate")),
-                    format_value(run_summary.get("best_train_success_rate")),
-                    format_value(run_summary.get("final_val_success_rate")),
-                    format_value(run_summary.get("best_val_success_rate")),
-                    format_value(run_summary.get("final_train_total_reward")),
-                    format_value(run_summary.get("final_val_total_reward")),
-                    reward_warning_label(run),
+                    str(comparison.get("reward_family", run["reward"].get("mode"))),
+                    str(comparison.get("phase_limit_mode", "none")),
+                    str(comparison.get("smooth_enabled")),
+                    str(comparison.get("warm_start")),
+                    format_value(summary.get("final_train_success_rate")),
+                    format_value(summary.get("final_val_success_rate")),
+                    format_value(nested_value(post_train_eval, "eval", "success_rate")),
+                    format_value(summary.get("final_train_total_reward")),
+                    format_value(summary.get("final_val_total_reward")),
+                    f"{format_value(summary.get('final_train_episodes_with_approach'))}/{format_value(summary.get('final_val_episodes_with_approach'))}",
+                    f"{format_value(summary.get('final_train_phase_stop_rate'))}/{format_value(summary.get('final_val_phase_stop_rate'))}",
                 ]
             )
             + " |"
         )
 
-    lines.extend(
-        [
-            "",
-            "## Phase and Curriculum",
-            "",
-            "| Run | Train Phase Counts | Val Phase Counts | Train Phase Episode Counts | Val Phase Episode Counts | Train Mean Transitions | Val Mean Transitions | APPROACH Used? |",
-            "| --- | --- | --- | --- | --- | ---: | ---: | --- |",
-        ]
-    )
-
+    per_run_lines = []
     for run in runs:
-        run_summary = run["summary"]
-        approach_used = has_nonzero_nested_value(run_summary, "final_train_phase_counts", ("approach",)) or has_nonzero_nested_value(
-            run_summary, "final_val_phase_counts", ("approach",)
-        )
-        lines.append(
-            "| "
-            + " | ".join(
-                [
-                    run["name"],
-                    f"`{run_summary.get('final_train_phase_counts', {})}`",
-                    f"`{run_summary.get('final_val_phase_counts', {})}`",
-                    f"`{run_summary.get('final_train_phase_episode_counts', {})}`",
-                    f"`{run_summary.get('final_val_phase_episode_counts', {})}`",
-                    format_value(run_summary.get("final_train_num_phase_transitions")),
-                    format_value(run_summary.get("final_val_num_phase_transitions")),
-                    "yes" if approach_used else "no",
-                ]
-            )
-            + " |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## Reward Composition",
-            "",
-            "| Run | Train Reward Shares | Val Reward Shares | Train Micro-Progress Counts | Val Micro-Progress Counts |",
-            "| --- | --- | --- | --- | --- |",
-        ]
-    )
-
-    for run in runs:
-        run_summary = run["summary"]
-        lines.append(
-            "| "
-            + " | ".join(
-                [
-                    run["name"],
-                    f"`{run_summary.get('final_train_reward_shares', {})}`",
-                    f"`{run_summary.get('final_val_reward_shares', {})}`",
-                    f"`{run_summary.get('final_train_micro_progress_counts', {})}`",
-                    f"`{run_summary.get('final_val_micro_progress_counts', {})}`",
-                ]
-            )
-            + " |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## Interpretation",
-            "",
-        ]
-    )
-
-    if full_vs_subprog is not None:
-        lines.extend(
+        summary = run["summary"]
+        post_train_eval = run.get("post_train_eval", {})
+        post_train_eval_metrics = post_train_eval.get("eval", {})
+        post_train_eval_selection = post_train_eval.get("selection", {})
+        per_run_lines.extend(
             [
-                f"- `{full_vs_subprog['full_run']['name']}` {full_vs_subprog['train_relation']} `{full_vs_subprog['subprog_run']['name']}` on final train success: `{format_value(full_vs_subprog['train_full'])}` vs `{format_value(full_vs_subprog['train_subprog'])}`.",
-                f"- `{full_vs_subprog['full_run']['name']}` {full_vs_subprog['val_relation']} `{full_vs_subprog['subprog_run']['name']}` on final validation success: `{format_value(full_vs_subprog['val_full'])}` vs `{format_value(full_vs_subprog['val_subprog'])}`.",
+                f"### {run['name']}",
+                f"- Directory: `{run['dir']}`",
+                f"- Reward mode / family: `{run['reward'].get('mode')}` / `{run['comparison'].get('reward_family')}`",
+                f"- Post-training checkpoint eval: success=`{format_value(post_train_eval_metrics.get('success_rate'))}`, total reward=`{format_value(post_train_eval_metrics.get('mean_total_reward'))}`, checkpoint step=`{format_value(post_train_eval_selection.get('checkpoint_step'))}`, mode=`{format_value(post_train_eval_selection.get('mode'))}`",
+                f"- Reward shares: `{summary.get('final_train_reward_shares')}` (train), `{summary.get('final_val_reward_shares')}` (val)",
+                f"- Phase counts: `{summary.get('final_train_phase_counts')}` (train), `{summary.get('final_val_phase_counts')}` (val)",
+                f"- Phase stop counts: `{summary.get('final_train_phase_stop_counts')}` (train), `{summary.get('final_val_phase_stop_counts')}` (val)",
+                f"- Micro-progress counts: `{summary.get('final_train_micro_progress_counts')}` (train), `{summary.get('final_val_micro_progress_counts')}` (val)",
+                f"- Plots present: `{run['plot_files']}`",
+                "",
             ]
         )
+        selection_warning = post_train_eval_selection.get("selection_warning")
+        if selection_warning:
+            per_run_lines.extend([f"- Post-training eval warning: `{selection_warning}`", ""])
 
-    suite_full = next((run for run in runs if run["name"] in {"lunarlander_grpo_suite_full", "full"}), None)
-    if suite_full is not None:
-        lines.append(f"- `suite_full` curriculum summary: {phase_curriculum_summary(suite_full)}.")
-
-    lines.extend(
+    report = "\n".join(
         [
-            f"- APPROACH was {'observed' if any_approach_usage else 'not observed'} anywhere in the suite. In the saved suite artifacts, all reported APPROACH counts remain zero.",
-            f"- Micro-progress rewards were {'used' if any_micro_progress_usage else 'never triggered'} anywhere in the suite. In the saved suite artifacts, all micro-progress counts remain zero.",
-            (
-                "- `terminal_smooth` is the lone warning case, which is consistent with smoothness reducing exploration here without improving validation."
-                if warning_runs
-                else "- No reward-hacking warning was triggered in the suite."
-            ),
-            "- Dense reward improved total reward relative to terminal-only baselines, but the full dense mix did not beat the simpler `terminal_sub_prog` setting on task success.",
-            "- LunarLander remains a classical-control sanity check only; any positive result here validates reward plumbing, not VLA transfer.",
+            "# LunarLander Comparison Report",
             "",
-            "## Artifact Appendix",
+            "## Overview",
+            *overview_lines,
             "",
+            "## Summary Table",
+            *table_lines,
+            "",
+            "## Per-Run Details",
+            *per_run_lines,
         ]
     )
-
-    for run in runs:
-        lines.extend(
-            [
-                f"- `{run['name']}`: `{run['dir']}`",
-                f"  - Plots present: `{run['plots_present']}`",
-                f"  - Trace files present: `{run['trace_files_present']}`",
-                f"  - Trajectory dumps: `json={run['trajectory_dump_count']}`, `png={run['trajectory_png_count']}`",
-                f"  - Run report present: `{run['run_report_present']}`; metrics history present: `csv={run['metrics_history_csv_present']}`, `jsonl={run['metrics_history_jsonl_present']}`",
-            ]
-        )
-
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    output_path.write_text(report, encoding="utf-8")
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("run_dirs", nargs="+", help="One or more LunarLander run directories")
-    parser.add_argument("--output", default="lunarlander_experiment_report.md", help="Output markdown path")
+    parser = argparse.ArgumentParser(description="Aggregate LunarLander comparison runs.")
+    parser.add_argument("run_dirs", nargs="+", type=Path, help="Run directories to summarize.")
+    parser.add_argument("--output", required=True, type=Path, help="Markdown report output path.")
+    parser.add_argument("--csv-output", type=Path, default=None, help="Optional CSV path. Defaults next to --output.")
     parser.add_argument(
-        "--csv-output",
-        default=None,
-        help="Optional CSV output path. Defaults to a sibling CSV next to the markdown report.",
+        "--post-train-eval-name",
+        type=str,
+        default="post_train_checkpoint_eval.json",
+        help="Checkpoint evaluation JSON filename expected inside each run directory.",
     )
     args = parser.parse_args()
 
-    output_path = Path(args.output)
-    csv_output_path = Path(args.csv_output) if args.csv_output else output_path.with_suffix(".csv")
-    runs = [summarize_run(Path(path)) for path in args.run_dirs]
-    build_report(runs=runs, output_path=output_path)
-    write_csv(rows=build_csv_rows(runs), output_path=csv_output_path)
+    runs = [summarize_run(run_dir, args.post_train_eval_name) for run_dir in args.run_dirs]
+    csv_output = args.csv_output or args.output.with_suffix(".csv")
+    write_csv(build_csv_rows(runs), csv_output)
+    build_report(runs, args.output)
 
 
 if __name__ == "__main__":

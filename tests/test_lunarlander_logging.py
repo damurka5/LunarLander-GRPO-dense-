@@ -11,12 +11,17 @@ def test_artifact_logger_writes_metrics_and_report(tmp_path):
             "trainer": {"experiment_name": "unit_test_run"},
             "data": {"train_batch_size": 4, "val_batch_size": 2, "n_samples": 2},
             "reward": {
-                "weights": {"sub": 0.1, "prog": 0.3, "smooth": 0.005, "final": 1.0},
-                "phase_thresholds": {"center_x_abs_for_align": 0.35},
-                "success": {"max_abs_x": 0.2},
+                "mode": "lunarlander_shaped",
+                "weights": {"env": 0.0, "sub": 0.2, "prog": 0.4, "smooth": 0.002, "final": 1.0},
+                "phase_thresholds": {"center_x_abs_for_align": 0.30},
+                "subgoal": {"deadband_eps": 0.01},
+                "success": {"max_abs_x": 0.25},
             },
+            "phase_curriculum": {"mode": "none"},
+            "comparison": {"reward_family": "phase_sparse", "phase_limit_mode": "none", "warm_start": False},
             "eval": {"seed_list": [0, 1]},
             "actor_rollout_ref": {
+                "model": {"init_checkpoint_path": None},
                 "actor": {"ppo_epochs": 2, "optim": {"lr": 3e-4}},
                 "rollout": {"env_name": "LunarLander-v3"},
             },
@@ -55,14 +60,30 @@ def test_artifact_logger_writes_metrics_and_report(tmp_path):
             "val/test_reward/phase_episode_counts/align": 2.0,
             "val/test_reward/phase_episode_counts/descend": 2.0,
             "val/test_reward/phase_episode_counts/touchdown": 2.0,
-            "train_reward/episodes_with_micro_progress/enter_x_corridor_070": 4.0,
+            "train_reward/episodes_with_approach": 1.0,
+            "val/test_reward/episodes_with_approach": 1.0,
             "train_reward/episodes_with_micro_progress/enter_x_corridor_050": 3.0,
             "train_reward/episodes_with_micro_progress/enter_x_corridor_035": 2.0,
-            "val/test_reward/episodes_with_micro_progress/enter_x_corridor_070": 3.0,
             "val/test_reward/episodes_with_micro_progress/enter_x_corridor_050": 2.0,
             "val/test_reward/episodes_with_micro_progress/enter_x_corridor_035": 1.0,
+            "train_reward/share_abs_weighted_r_env": 0.0,
             "train_reward/share_abs_weighted_r_micro": 0.12,
+            "val/test_reward/share_abs_weighted_r_env": 0.0,
             "val/test_reward/share_abs_weighted_r_micro": 0.11,
+            "train_reward/phase_stop_rate": 0.25,
+            "val/test_reward/phase_stop_rate": 0.0,
+            "train_reward/phase_stop_counts/approach": 1.0,
+            "train_reward/phase_stop_counts/align": 0.0,
+            "train_reward/phase_stop_counts/descend": 0.0,
+            "train_reward/phase_stop_counts/touchdown": 0.0,
+            "val/test_reward/phase_stop_counts/approach": 0.0,
+            "val/test_reward/phase_stop_counts/align": 0.0,
+            "val/test_reward/phase_stop_counts/descend": 0.0,
+            "val/test_reward/phase_stop_counts/touchdown": 0.0,
+            "train_reward/episodes_stopped_by/step_limit": 1.0,
+            "train_reward/episodes_stopped_by/reward_plateau": 0.0,
+            "val/test_reward/episodes_stopped_by/step_limit": 0.0,
+            "val/test_reward/episodes_stopped_by/reward_plateau": 0.0,
             "diagnostics/reward_hacking_warning": 0.0,
         },
     )
@@ -78,13 +99,19 @@ def test_artifact_logger_writes_metrics_and_report(tmp_path):
     assert summary["final_val_fuel_proxy"] == 9.0
     assert summary["final_eval_full_seed_coverage"] == 1.0
     assert summary["final_val_phase_counts"]["touchdown"] == 4.0
-    assert summary["final_train_micro_progress_counts"]["enter_x_corridor_070"] == 4.0
+    assert summary["final_train_episodes_with_approach"] == 1.0
     assert summary["final_train_micro_progress_counts"]["enter_x_corridor_050"] == 3.0
+    assert summary["final_train_phase_stop_rate"] == 0.25
+    assert summary["final_train_phase_stop_counts"]["approach"] == 1.0
     assert summary["final_train_reward_shares"]["micro_progress"] == 0.12
+    assert summary["final_train_reward_shares"]["env"] == 0.0
 
     report = (tmp_path / "run_report.md").read_text(encoding="utf-8")
     assert "LunarLander Run Report" in report
+    assert "Success-rate plot" in report
     assert "Final validation fuel proxy" in report
     assert "Validation seed coverage" in report
+    assert "Final train episodes with APPROACH" in report
+    assert "Final train phase stop rate" in report
     assert "Final train micro-progress counts" in report
     assert "LunarLander-v3" in report

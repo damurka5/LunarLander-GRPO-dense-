@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+PHASE_ORDER = ("APPROACH", "ALIGN", "DESCEND", "TOUCHDOWN")
+
 
 def _nested_get(data: dict[str, Any] | None, keys: list[str], default=None):
     current = data
@@ -250,6 +252,7 @@ class LunarLanderArtifactLogger:
         return max(ys)
 
     def _final_summary(self) -> dict[str, Any]:
+        phases = ("approach", "align", "descend", "touchdown")
         summary = {
             "environment": _nested_get(self.config, ["actor_rollout_ref", "rollout", "env_name"], "LunarLander-v3"),
             "final_train_success_rate": self._latest_value("train_reward/success_rate"),
@@ -262,34 +265,47 @@ class LunarLanderArtifactLogger:
             "final_val_fuel_proxy": self._latest_value("val/test_reward/mean_fuel_proxy"),
             "final_reward_hacking_warning": self._latest_value("diagnostics/reward_hacking_warning"),
             "final_train_phase_counts": {
-                phase: self._latest_value(f"train_reward/phase_counts/{phase}")
-                for phase in ("approach", "align", "descend", "touchdown")
+                phase: self._latest_value(f"train_reward/phase_counts/{phase}") for phase in phases
             },
             "final_train_phase_episode_counts": {
-                phase: self._latest_value(f"train_reward/phase_episode_counts/{phase}")
-                for phase in ("approach", "align", "descend", "touchdown")
+                phase: self._latest_value(f"train_reward/phase_episode_counts/{phase}") for phase in phases
             },
             "final_val_phase_counts": {
-                phase: self._latest_value(f"val/test_reward/phase_counts/{phase}")
-                for phase in ("approach", "align", "descend", "touchdown")
+                phase: self._latest_value(f"val/test_reward/phase_counts/{phase}") for phase in phases
             },
             "final_val_phase_episode_counts": {
-                phase: self._latest_value(f"val/test_reward/phase_episode_counts/{phase}")
-                for phase in ("approach", "align", "descend", "touchdown")
+                phase: self._latest_value(f"val/test_reward/phase_episode_counts/{phase}") for phase in phases
             },
             "final_train_num_phase_transitions": self._latest_value("train_reward/mean_num_phase_transitions"),
             "final_val_num_phase_transitions": self._latest_value("val/test_reward/mean_num_phase_transitions"),
+            "final_train_episodes_with_approach": self._latest_value("train_reward/episodes_with_approach"),
+            "final_val_episodes_with_approach": self._latest_value("val/test_reward/episodes_with_approach"),
+            "final_train_phase_stop_rate": self._latest_value("train_reward/phase_stop_rate"),
+            "final_val_phase_stop_rate": self._latest_value("val/test_reward/phase_stop_rate"),
+            "final_train_phase_stop_counts": {
+                phase: self._latest_value(f"train_reward/phase_stop_counts/{phase}") for phase in phases
+            },
+            "final_val_phase_stop_counts": {
+                phase: self._latest_value(f"val/test_reward/phase_stop_counts/{phase}") for phase in phases
+            },
+            "final_train_phase_stop_reasons": {
+                "step_limit": self._latest_value("train_reward/episodes_stopped_by/step_limit"),
+                "reward_plateau": self._latest_value("train_reward/episodes_stopped_by/reward_plateau"),
+            },
+            "final_val_phase_stop_reasons": {
+                "step_limit": self._latest_value("val/test_reward/episodes_stopped_by/step_limit"),
+                "reward_plateau": self._latest_value("val/test_reward/episodes_stopped_by/reward_plateau"),
+            },
             "final_train_micro_progress_counts": {
-                "enter_x_corridor_070": self._latest_value("train_reward/episodes_with_micro_progress/enter_x_corridor_070"),
                 "enter_x_corridor_050": self._latest_value("train_reward/episodes_with_micro_progress/enter_x_corridor_050"),
                 "enter_x_corridor_035": self._latest_value("train_reward/episodes_with_micro_progress/enter_x_corridor_035"),
             },
             "final_val_micro_progress_counts": {
-                "enter_x_corridor_070": self._latest_value("val/test_reward/episodes_with_micro_progress/enter_x_corridor_070"),
                 "enter_x_corridor_050": self._latest_value("val/test_reward/episodes_with_micro_progress/enter_x_corridor_050"),
                 "enter_x_corridor_035": self._latest_value("val/test_reward/episodes_with_micro_progress/enter_x_corridor_035"),
             },
             "final_train_reward_shares": {
+                "env": self._latest_value("train_reward/share_abs_weighted_r_env"),
                 "subgoal": self._latest_value("train_reward/share_abs_weighted_r_sub"),
                 "progress": self._latest_value("train_reward/share_abs_weighted_r_prog"),
                 "micro_progress": self._latest_value("train_reward/share_abs_weighted_r_micro"),
@@ -297,6 +313,7 @@ class LunarLanderArtifactLogger:
                 "final": self._latest_value("train_reward/share_abs_weighted_r_final"),
             },
             "final_val_reward_shares": {
+                "env": self._latest_value("val/test_reward/share_abs_weighted_r_env"),
                 "subgoal": self._latest_value("val/test_reward/share_abs_weighted_r_sub"),
                 "progress": self._latest_value("val/test_reward/share_abs_weighted_r_prog"),
                 "micro_progress": self._latest_value("val/test_reward/share_abs_weighted_r_micro"),
@@ -327,8 +344,11 @@ class LunarLanderArtifactLogger:
         eval_cfg = self.config.get("eval", {})
         trainer_cfg = self.config.get("trainer", {})
         data_cfg = self.config.get("data", {})
+        phase_curriculum_cfg = self.config.get("phase_curriculum", {})
+        comparison_cfg = self.config.get("comparison", {})
         rollout_cfg = _nested_get(self.config, ["actor_rollout_ref", "rollout"], {})
         actor_cfg = _nested_get(self.config, ["actor_rollout_ref", "actor"], {})
+        model_cfg = _nested_get(self.config, ["actor_rollout_ref", "model"], {})
         current_ablation = str(trainer_cfg.get("experiment_name", "unknown"))
         interpretation_lines = []
 
@@ -365,27 +385,22 @@ class LunarLanderArtifactLogger:
 - Eval seed hash: `{hashlib.md5(json.dumps(eval_cfg.get("seed_list", []), sort_keys=True).encode("utf-8")).hexdigest()[:12]}`
 - Deterministic eval: `{summary.get("final_eval_deterministic")}`
 - Evaluated episodes per validation window: `{summary.get("final_val_num_eval_episodes")}`
+- Reward profile: `{comparison_cfg.get("reward_family", reward_cfg.get("mode"))}`
+- Phase curriculum mode: `{phase_curriculum_cfg.get("mode", "none")}`
+- Phase curriculum settings: `{phase_curriculum_cfg}`
+- Warm-start checkpoint: `{model_cfg.get("init_checkpoint_path", rollout_cfg.get("pretrained_checkpoint"))}`
 
 ## Reward Definition
 
-- Total reward: `w_sub * r_sub + w_prog * (r_prog + r_micro) + w_smooth * r_smooth + w_final * r_final_terminal_only`
-- Weights: `sub={weights.get("sub")}`, `prog={weights.get("prog")}`, `smooth={weights.get("smooth")}`, `final={weights.get("final")}`
+- Reward mode: `{reward_cfg.get("mode")}`
+- Total reward: `w_env * r_env + w_sub * r_sub + w_prog * (r_prog + r_micro) + w_smooth * r_smooth + w_final * r_final_terminal_only`
+- Weights: `env={weights.get("env")}`, `sub={weights.get("sub")}`, `prog={weights.get("prog")}`, `smooth={weights.get("smooth")}`, `final={weights.get("final")}`
 - Subgoal reward: `clip(f(s_(t-1)) - f(s_t), -1, 1)` with phase-local error functions
-- Progress reward: first-entry phase bonuses plus one-time micro-progress corridor bonuses
+- Progress reward: first-entry phase bonuses plus one-time APPROACH-stage `|x| < 0.50` and `|x| < 0.35` corridor bonuses when enabled
 - Subgoal settings: `{reward_cfg.get("subgoal", {})}`
 - Smoothness reward: `{reward_cfg.get("smoothness", {})}`
 - Phase thresholds: `{reward_cfg.get("phase_thresholds", {})}`
 - Success thresholds: `{reward_cfg.get("success", {})}`
-
-## Ablations
-
-| Ablation | w_sub | w_prog | w_smooth | w_final | Status |
-| --- | ---: | ---: | ---: | ---: | --- |
-| terminal_only | 0.0 | 0.0 | 0.0 | 1.0 | compare manually / suite |
-| terminal_smooth | 0.0 | 0.0 | >0 | 1.0 | compare manually / suite |
-| terminal_sub_prog | >0 | >0 | 0.0 | 1.0 | compare manually / suite |
-| full | >0 | >0 | >0 | 1.0 | compare manually / suite |
-| dense_only | >0 | >0 | >0 | 0.0 | diagnostic only |
 
 ## Results
 
@@ -401,18 +416,29 @@ class LunarLanderArtifactLogger:
 - Final train phase episode counts: `{summary.get("final_train_phase_episode_counts")}`
 - Final validation phase counts: `{summary.get("final_val_phase_counts")}`
 - Final validation phase episode counts: `{summary.get("final_val_phase_episode_counts")}`
+- Final train episodes with APPROACH: `{summary.get("final_train_episodes_with_approach")}`
+- Final validation episodes with APPROACH: `{summary.get("final_val_episodes_with_approach")}`
 - Final train mean phase transitions: `{summary.get("final_train_num_phase_transitions")}`
 - Final validation mean phase transitions: `{summary.get("final_val_num_phase_transitions")}`
+- Final train phase stop rate: `{summary.get("final_train_phase_stop_rate")}`
+- Final validation phase stop rate: `{summary.get("final_val_phase_stop_rate")}`
+- Final train phase stop counts: `{summary.get("final_train_phase_stop_counts")}`
+- Final validation phase stop counts: `{summary.get("final_val_phase_stop_counts")}`
+- Final train phase stop reasons: `{summary.get("final_train_phase_stop_reasons")}`
+- Final validation phase stop reasons: `{summary.get("final_val_phase_stop_reasons")}`
 - Final train micro-progress counts: `{summary.get("final_train_micro_progress_counts")}`
 - Final validation micro-progress counts: `{summary.get("final_val_micro_progress_counts")}`
 - Final train reward shares: `{summary.get("final_train_reward_shares")}`
 - Final validation reward shares: `{summary.get("final_val_reward_shares")}`
 - Validation seed coverage: `{summary.get("final_val_num_eval_episodes")}` / `{summary.get("final_eval_num_seeds_configured")}` episodes, full coverage=`{summary.get("final_eval_full_seed_coverage")}`
 - Reward overview plot: `plots/reward_overview.png`
+- Success-rate plot: `plots/success_rate.png`
 - Reward component plot: `plots/reward_components_train.png`
+- Weighted reward contribution plot: `plots/reward_weighted_contributions_train.png`
+- Phase usage plot: `plots/phase_usage_train.png`
 - Task metrics plot: `plots/task_metrics_train.png`
 - Alignment diagnostics plot: `plots/alignment_diagnostics.png`
-- Trajectory dumps: `trajectory_dumps/`
+- Trajectory dumps: `trajectory_dumps/` including `*_phase_segments.csv`
 - Audit traces: `audit_traces_train.csv`, `audit_traces_val.csv`
 
 ## Interpretation
@@ -436,6 +462,16 @@ class LunarLanderArtifactLogger:
         )
         self._plot_lines(
             specs=[
+                ("train_reward/success_rate", "Train Success Rate"),
+                ("val/test_reward/success_rate", "Val Success Rate"),
+            ],
+            title="Success Rate",
+            ylabel="Success Rate",
+            filename="success_rate.png",
+        )
+        self._plot_lines(
+            specs=[
+                ("train_reward/mean_r_env", "Env"),
                 ("train_reward/mean_r_sub", "Subgoal"),
                 ("train_reward/mean_r_prog", "Progress"),
                 ("train_reward/mean_r_micro", "Micro-Progress"),
@@ -448,8 +484,33 @@ class LunarLanderArtifactLogger:
         )
         self._plot_lines(
             specs=[
+                ("train_reward/mean_weighted_r_env", "Weighted Env"),
+                ("train_reward/mean_weighted_r_sub", "Weighted Subgoal"),
+                ("train_reward/mean_weighted_r_prog", "Weighted Progress"),
+                ("train_reward/mean_weighted_r_micro", "Weighted Micro-Progress"),
+                ("train_reward/mean_weighted_r_smooth", "Weighted Smoothness"),
+                ("train_reward/mean_weighted_r_final", "Weighted Final"),
+            ],
+            title="Train Reward Actual Weighted Contributions",
+            ylabel="Mean Weighted Episode Contribution",
+            filename="reward_weighted_contributions_train.png",
+        )
+        self._plot_lines(
+            specs=[
+                ("train_reward/phase_counts/approach", "APPROACH steps"),
+                ("train_reward/phase_counts/align", "ALIGN steps"),
+                ("train_reward/phase_counts/descend", "DESCEND steps"),
+                ("train_reward/phase_counts/touchdown", "TOUCHDOWN steps"),
+            ],
+            title="Train Phase Usage",
+            ylabel="Episode-Window Phase Step Count",
+            filename="phase_usage_train.png",
+        )
+        self._plot_lines(
+            specs=[
                 ("train_reward/success_rate", "Success Rate"),
                 ("train_reward/crash_rate", "Crash Rate"),
+                ("train_reward/phase_stop_rate", "Phase Stop Rate"),
                 ("train_reward/mean_num_action_switches", "Action Switches"),
                 ("train_reward/mean_episode_length", "Episode Length"),
             ],
@@ -480,13 +541,76 @@ class LunarLanderArtifactLogger:
         )
 
 
-def write_trajectory_plot(payload: dict[str, Any], output_path: str | Path):
-    plt = _load_matplotlib()
-    if plt is None:
-        return
-
+def write_phase_segments(payload: dict[str, Any], output_path: str | Path):
     steps = payload.get("steps", [])
     if not steps:
+        return
+
+    output_path = Path(output_path)
+    segment_path = output_path.with_name(f"{output_path.stem}_phase_segments.csv")
+    segment_path.parent.mkdir(parents=True, exist_ok=True)
+
+    rows = []
+    current_phase = steps[0].get("phase_cur") or steps[0].get("phase")
+    start_step = int(steps[0]["step"])
+    start_idx = 0
+    previous_step = start_step
+
+    for idx, item in enumerate(steps[1:], start=1):
+        phase = item.get("phase_cur") or item.get("phase")
+        step_id = int(item["step"])
+        if phase == current_phase:
+            previous_step = step_id
+            continue
+
+        rows.append(
+            {
+                "phase": current_phase,
+                "start_step": start_step,
+                "end_step": previous_step,
+                "num_steps": previous_step - start_step + 1,
+                "start_x": steps[start_idx]["next_obs"][0],
+                "start_y": steps[start_idx]["next_obs"][1],
+                "end_x": steps[idx - 1]["next_obs"][0],
+                "end_y": steps[idx - 1]["next_obs"][1],
+            }
+        )
+        current_phase = phase
+        start_step = step_id
+        start_idx = idx
+        previous_step = step_id
+
+    rows.append(
+        {
+            "phase": current_phase,
+            "start_step": start_step,
+            "end_step": previous_step,
+            "num_steps": previous_step - start_step + 1,
+            "start_x": steps[start_idx]["next_obs"][0],
+            "start_y": steps[start_idx]["next_obs"][1],
+            "end_x": steps[-1]["next_obs"][0],
+            "end_y": steps[-1]["next_obs"][1],
+        }
+    )
+
+    with segment_path.open("w", encoding="utf-8", newline="") as file_obj:
+        writer = csv.DictWriter(
+            file_obj,
+            fieldnames=("phase", "start_step", "end_step", "num_steps", "start_x", "start_y", "end_x", "end_y"),
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_trajectory_plot(payload: dict[str, Any], output_path: str | Path):
+    steps = payload.get("steps", [])
+    if not steps:
+        return
+
+    write_phase_segments(payload, output_path)
+
+    plt = _load_matplotlib()
+    if plt is None:
         return
 
     step_ids = [item["step"] for item in steps]
@@ -495,15 +619,15 @@ def write_trajectory_plot(payload: dict[str, Any], output_path: str | Path):
     vx = [item["next_obs"][2] for item in steps]
     vy = [item["next_obs"][3] for item in steps]
     theta = [item["next_obs"][4] for item in steps]
-    phases = [item["phase"] for item in steps]
+    phases = [item.get("phase_cur") or item["phase"] for item in steps]
     r_total = [item["reward"]["r_total"] for item in steps]
+    r_env = [item["reward"].get("r_env", 0.0) for item in steps]
     r_sub = [item["reward"]["r_sub"] for item in steps]
     r_prog = [item["reward"]["r_prog"] for item in steps]
     r_micro = [item["reward"].get("r_micro", 0.0) for item in steps]
     r_smooth = [item["reward"]["r_smooth"] for item in steps]
-    unique_phases = list(dict.fromkeys(phases))
-    phase_to_idx = {label: idx for idx, label in enumerate(unique_phases)}
-    phase_idx = [phase_to_idx[label] for label in phases]
+    phase_to_idx = {label: idx for idx, label in enumerate(PHASE_ORDER)}
+    phase_idx = [phase_to_idx.get(label, 0) for label in phases]
 
     fig, axes = plt.subplots(2, 2, figsize=(11, 8))
 
@@ -522,6 +646,7 @@ def write_trajectory_plot(payload: dict[str, Any], output_path: str | Path):
     axes[0, 1].legend()
 
     axes[1, 0].plot(step_ids, r_total, label="r_total")
+    axes[1, 0].plot(step_ids, r_env, label="r_env")
     axes[1, 0].plot(step_ids, r_sub, label="r_sub")
     axes[1, 0].plot(step_ids, r_prog, label="r_prog")
     axes[1, 0].plot(step_ids, r_micro, label="r_micro")
@@ -531,12 +656,16 @@ def write_trajectory_plot(payload: dict[str, Any], output_path: str | Path):
     axes[1, 0].grid(alpha=0.3)
     axes[1, 0].legend()
 
-    axes[1, 1].step(step_ids, phase_idx, where="mid", linewidth=1.2)
+    for idx in range(1, len(phases)):
+        if phases[idx] != phases[idx - 1]:
+            axes[1, 1].axvline(step_ids[idx], color="black", linestyle="--", linewidth=0.8, alpha=0.45)
+    axes[1, 1].step(step_ids, phase_idx, where="post", linewidth=1.5)
     axes[1, 1].scatter(step_ids, phase_idx, c=phase_idx, cmap="viridis", s=12)
-    axes[1, 1].set_title("Phase Transition Timeline")
+    axes[1, 1].set_title("Exact Phase Separation")
     axes[1, 1].set_xlabel("Step")
     axes[1, 1].set_yticks(list(phase_to_idx.values()))
-    axes[1, 1].set_yticklabels(unique_phases)
+    axes[1, 1].set_yticklabels(PHASE_ORDER)
+    axes[1, 1].set_ylim(-0.3, len(PHASE_ORDER) - 0.7)
     axes[1, 1].grid(alpha=0.3)
 
     outcome = payload.get("final_outcome", {})

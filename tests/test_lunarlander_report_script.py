@@ -5,17 +5,19 @@ import sys
 from pathlib import Path
 
 
-def _write_run(run_dir: Path, name: str, weights: dict, summary: dict):
+def _write_run(run_dir: Path, name: str, mode: str, comparison: dict, weights: dict, summary: dict):
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run_config_snapshot.json").write_text(
         json.dumps(
             {
                 "trainer": {"experiment_name": name},
                 "reward": {
+                    "mode": mode,
                     "weights": weights,
-                    "phase_thresholds": {"center_x_abs_for_align": 0.35},
-                    "success": {"max_abs_x": 0.2},
+                    "phase_thresholds": {"center_x_abs_for_align": 0.30},
+                    "success": {"max_abs_x": 0.25},
                 },
+                "comparison": comparison,
                 "eval": {"seed_list": [0, 1, 2]},
                 "actor_rollout_ref": {"rollout": {"env_name": "LunarLander-v3"}},
             }
@@ -23,217 +25,99 @@ def _write_run(run_dir: Path, name: str, weights: dict, summary: dict):
         encoding="utf-8",
     )
     (run_dir / "metrics_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    (run_dir / "post_train_checkpoint_eval.json").write_text(
+        json.dumps(
+            {
+                "selection": {
+                    "mode": "best_saved",
+                    "checkpoint_step": 149,
+                    "selection_warning": None,
+                },
+                "eval": {
+                    "success_rate": summary["final_val_success_rate"] + 0.01,
+                    "mean_total_reward": summary["final_val_total_reward"] + 0.05,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     (run_dir / "run_report.md").write_text("# Stub run report\n", encoding="utf-8")
     (run_dir / "metrics_history.csv").write_text("step,value\n0,1\n", encoding="utf-8")
     (run_dir / "metrics_history.jsonl").write_text('{"step": 0}\n', encoding="utf-8")
     plots_dir = run_dir / "plots"
     plots_dir.mkdir(exist_ok=True)
     (plots_dir / "reward_overview.png").write_text("", encoding="utf-8")
+    (plots_dir / "success_rate.png").write_text("", encoding="utf-8")
     (plots_dir / "task_metrics_train.png").write_text("", encoding="utf-8")
-    (run_dir / "audit_traces_train.csv").write_text("step\n0\n", encoding="utf-8")
     trajectory_dir = run_dir / "trajectory_dumps"
     trajectory_dir.mkdir(exist_ok=True)
     (trajectory_dir / "success_seed_0_step_0.json").write_text("{}", encoding="utf-8")
-    (trajectory_dir / "success_seed_0_step_0.png").write_text("", encoding="utf-8")
+
+
+def _summary(train_success: float, val_success: float, reward_shares: dict, *, warm_start=False):
+    return {
+        "final_train_success_rate": train_success,
+        "best_train_success_rate": train_success,
+        "final_val_success_rate": val_success,
+        "best_val_success_rate": val_success,
+        "final_train_total_reward": train_success,
+        "final_val_total_reward": val_success,
+        "final_reward_hacking_warning": 0.0,
+        "final_train_phase_counts": {"approach": 4.0, "align": 6.0, "descend": 2.0, "touchdown": 1.0},
+        "final_val_phase_counts": {"approach": 2.0, "align": 4.0, "descend": 2.0, "touchdown": 1.0},
+        "final_train_phase_episode_counts": {"approach": 3.0, "align": 4.0, "descend": 2.0, "touchdown": 1.0},
+        "final_val_phase_episode_counts": {"approach": 2.0, "align": 3.0, "descend": 2.0, "touchdown": 1.0},
+        "final_train_num_phase_transitions": 1.5,
+        "final_val_num_phase_transitions": 1.2,
+        "final_train_episodes_with_approach": 3.0,
+        "final_val_episodes_with_approach": 2.0,
+        "final_train_phase_stop_rate": 0.25 if not warm_start else 0.0,
+        "final_val_phase_stop_rate": 0.0,
+        "final_train_phase_stop_counts": {"approach": 1.0, "align": 0.0, "descend": 0.0, "touchdown": 0.0},
+        "final_val_phase_stop_counts": {"approach": 0.0, "align": 0.0, "descend": 0.0, "touchdown": 0.0},
+        "final_train_phase_stop_reasons": {"step_limit": 1.0, "reward_plateau": 0.0},
+        "final_val_phase_stop_reasons": {"step_limit": 0.0, "reward_plateau": 0.0},
+        "final_train_micro_progress_counts": {"enter_x_corridor_050": 2.0, "enter_x_corridor_035": 1.0},
+        "final_val_micro_progress_counts": {"enter_x_corridor_050": 1.0, "enter_x_corridor_035": 1.0},
+        "final_train_reward_shares": reward_shares,
+        "final_val_reward_shares": reward_shares,
+    }
 
 
 def test_report_script_generates_markdown_and_csv(tmp_path):
-    run_terminal_only = tmp_path / "terminal_only"
-    run_terminal_smooth = tmp_path / "terminal_smooth"
-    run_terminal_sub_prog = tmp_path / "terminal_sub_prog"
-    run_full = tmp_path / "full"
+    run_env = tmp_path / "env_usual"
+    run_binary = tmp_path / "binary_scratch"
+    run_warm = tmp_path / "binary_warmstart"
 
     _write_run(
-        run_terminal_only,
-        "terminal_only",
-        {"sub": 0.0, "prog": 0.0, "smooth": 0.0, "final": 1.0},
-        {
-            "final_train_success_rate": None,
-            "best_train_success_rate": None,
-            "final_val_success_rate": 0.20,
-            "best_val_success_rate": 0.35,
-            "final_train_total_reward": None,
-            "final_val_total_reward": 0.20,
-            "final_reward_hacking_warning": None,
-            "final_eval_num_seeds_configured": 3.0,
-            "final_val_num_eval_episodes": 3.0,
-            "final_eval_full_seed_coverage": 1.0,
-            "final_eval_seed_hash": "seedhash",
-            "final_train_phase_counts": {phase: None for phase in ("approach", "align", "descend", "touchdown")},
-            "final_val_phase_counts": {"approach": 0.0, "align": 2.0, "descend": 1.0, "touchdown": 0.0},
-            "final_train_phase_episode_counts": {phase: None for phase in ("approach", "align", "descend", "touchdown")},
-            "final_val_phase_episode_counts": {"approach": 0.0, "align": 2.0, "descend": 1.0, "touchdown": 0.0},
-            "final_train_num_phase_transitions": None,
-            "final_val_num_phase_transitions": 0.5,
-            "final_train_micro_progress_counts": {
-                "enter_x_corridor_070": None,
-                "enter_x_corridor_050": None,
-                "enter_x_corridor_035": None,
-            },
-            "final_val_micro_progress_counts": {
-                "enter_x_corridor_070": 0.0,
-                "enter_x_corridor_050": 0.0,
-                "enter_x_corridor_035": 0.0,
-            },
-            "final_train_reward_shares": {
-                "subgoal": None,
-                "progress": None,
-                "micro_progress": None,
-                "smoothness": None,
-                "final": None,
-            },
-            "final_val_reward_shares": {
-                "subgoal": 0.0,
-                "progress": 0.0,
-                "micro_progress": 0.0,
-                "smoothness": 0.0,
-                "final": 1.0,
-            },
-        },
+        run_env,
+        "env_usual",
+        "lunarlander_env",
+        {"reward_family": "env_usual", "phase_limit_mode": "none", "smooth_enabled": False, "warm_start": False, "warm_start_source": None},
+        {"env": 1.0, "sub": 0.0, "prog": 0.0, "smooth": 0.0, "final": 0.0},
+        _summary(0.18, 0.22, {"env": 1.0, "subgoal": 0.0, "progress": 0.0, "micro_progress": 0.0, "smoothness": 0.0, "final": 0.0}),
     )
     _write_run(
-        run_terminal_smooth,
-        "terminal_smooth",
-        {"sub": 0.0, "prog": 0.0, "smooth": 0.005, "final": 1.0},
-        {
-            "final_train_success_rate": 0.25,
-            "best_train_success_rate": 0.38,
-            "final_val_success_rate": 0.18,
-            "best_val_success_rate": 0.18,
-            "final_train_total_reward": 0.25,
-            "final_val_total_reward": 0.18,
-            "final_reward_hacking_warning": 1.0,
-            "final_eval_num_seeds_configured": 3.0,
-            "final_val_num_eval_episodes": 3.0,
-            "final_eval_full_seed_coverage": 1.0,
-            "final_eval_seed_hash": "seedhash",
-            "final_train_phase_counts": {"approach": 0.0, "align": 8.0, "descend": 1.0, "touchdown": 0.0},
-            "final_val_phase_counts": {"approach": 0.0, "align": 3.0, "descend": 1.0, "touchdown": 0.0},
-            "final_train_phase_episode_counts": {"approach": 0.0, "align": 4.0, "descend": 1.0, "touchdown": 0.0},
-            "final_val_phase_episode_counts": {"approach": 0.0, "align": 2.0, "descend": 1.0, "touchdown": 0.0},
-            "final_train_num_phase_transitions": 1.0,
-            "final_val_num_phase_transitions": 1.0,
-            "final_train_micro_progress_counts": {
-                "enter_x_corridor_070": 0.0,
-                "enter_x_corridor_050": 0.0,
-                "enter_x_corridor_035": 0.0,
-            },
-            "final_val_micro_progress_counts": {
-                "enter_x_corridor_070": 0.0,
-                "enter_x_corridor_050": 0.0,
-                "enter_x_corridor_035": 0.0,
-            },
-            "final_train_reward_shares": {
-                "subgoal": 0.0,
-                "progress": 0.0,
-                "micro_progress": 0.0,
-                "smoothness": 0.0,
-                "final": 0.25,
-            },
-            "final_val_reward_shares": {
-                "subgoal": 0.0,
-                "progress": 0.0,
-                "micro_progress": 0.0,
-                "smoothness": 0.0,
-                "final": 0.18,
-            },
-        },
+        run_binary,
+        "binary_scratch",
+        "lunarlander_binary",
+        {"reward_family": "binary_success", "phase_limit_mode": "none", "smooth_enabled": False, "warm_start": False, "warm_start_source": None},
+        {"env": 0.0, "sub": 0.0, "prog": 0.0, "smooth": 0.0, "final": 1.0},
+        _summary(0.12, 0.20, {"env": 0.0, "subgoal": 0.0, "progress": 0.0, "micro_progress": 0.0, "smoothness": 0.0, "final": 1.0}),
     )
     _write_run(
-        run_terminal_sub_prog,
-        "terminal_sub_prog",
-        {"sub": 0.1, "prog": 0.3, "smooth": 0.0, "final": 1.0},
+        run_warm,
+        "binary_warmstart",
+        "lunarlander_binary",
         {
-            "final_train_success_rate": 0.29,
-            "best_train_success_rate": 0.43,
-            "final_val_success_rate": 0.28,
-            "best_val_success_rate": 0.31,
-            "final_train_total_reward": 0.40,
-            "final_val_total_reward": 0.41,
-            "final_reward_hacking_warning": 0.0,
-            "final_eval_num_seeds_configured": 3.0,
-            "final_val_num_eval_episodes": 3.0,
-            "final_eval_full_seed_coverage": 1.0,
-            "final_eval_seed_hash": "seedhash",
-            "final_train_phase_counts": {"approach": 0.0, "align": 7.0, "descend": 2.0, "touchdown": 1.0},
-            "final_val_phase_counts": {"approach": 0.0, "align": 4.0, "descend": 2.0, "touchdown": 1.0},
-            "final_train_phase_episode_counts": {"approach": 0.0, "align": 4.0, "descend": 2.0, "touchdown": 1.0},
-            "final_val_phase_episode_counts": {"approach": 0.0, "align": 3.0, "descend": 2.0, "touchdown": 1.0},
-            "final_train_num_phase_transitions": 1.3,
-            "final_val_num_phase_transitions": 1.2,
-            "final_train_micro_progress_counts": {
-                "enter_x_corridor_070": 0.0,
-                "enter_x_corridor_050": 0.0,
-                "enter_x_corridor_035": 0.0,
-            },
-            "final_val_micro_progress_counts": {
-                "enter_x_corridor_070": 0.0,
-                "enter_x_corridor_050": 0.0,
-                "enter_x_corridor_035": 0.0,
-            },
-            "final_train_reward_shares": {
-                "subgoal": 0.33,
-                "progress": 0.44,
-                "micro_progress": 0.0,
-                "smoothness": 0.0,
-                "final": 0.23,
-            },
-            "final_val_reward_shares": {
-                "subgoal": 0.32,
-                "progress": 0.45,
-                "micro_progress": 0.0,
-                "smoothness": 0.0,
-                "final": 0.23,
-            },
+            "reward_family": "binary_success",
+            "phase_limit_mode": "none",
+            "smooth_enabled": False,
+            "warm_start": True,
+            "warm_start_source": "/tmp/good_checkpoint/lunarlander_policy.pt",
         },
-    )
-    _write_run(
-        run_full,
-        "full",
-        {"sub": 0.1, "prog": 0.3, "smooth": 0.005, "final": 1.0},
-        {
-            "final_train_success_rate": 0.16,
-            "best_train_success_rate": 0.41,
-            "final_val_success_rate": 0.22,
-            "best_val_success_rate": 0.22,
-            "final_train_total_reward": 0.20,
-            "final_val_total_reward": 0.27,
-            "final_reward_hacking_warning": 0.0,
-            "final_eval_num_seeds_configured": 3.0,
-            "final_val_num_eval_episodes": 3.0,
-            "final_eval_full_seed_coverage": 1.0,
-            "final_eval_seed_hash": "seedhash",
-            "final_train_phase_counts": {"approach": 0.0, "align": 8.0, "descend": 1.0, "touchdown": 0.0},
-            "final_val_phase_counts": {"approach": 0.0, "align": 5.0, "descend": 1.0, "touchdown": 0.0},
-            "final_train_phase_episode_counts": {"approach": 0.0, "align": 4.0, "descend": 1.0, "touchdown": 0.0},
-            "final_val_phase_episode_counts": {"approach": 0.0, "align": 3.0, "descend": 1.0, "touchdown": 0.0},
-            "final_train_num_phase_transitions": 1.0,
-            "final_val_num_phase_transitions": 1.1,
-            "final_train_micro_progress_counts": {
-                "enter_x_corridor_070": 0.0,
-                "enter_x_corridor_050": 0.0,
-                "enter_x_corridor_035": 0.0,
-            },
-            "final_val_micro_progress_counts": {
-                "enter_x_corridor_070": 0.0,
-                "enter_x_corridor_050": 0.0,
-                "enter_x_corridor_035": 0.0,
-            },
-            "final_train_reward_shares": {
-                "subgoal": 0.41,
-                "progress": 0.37,
-                "micro_progress": 0.0,
-                "smoothness": 0.09,
-                "final": 0.13,
-            },
-            "final_val_reward_shares": {
-                "subgoal": 0.39,
-                "progress": 0.40,
-                "micro_progress": 0.0,
-                "smoothness": 0.02,
-                "final": 0.18,
-            },
-        },
+        {"env": 0.0, "sub": 0.0, "prog": 0.0, "smooth": 0.0, "final": 1.0},
+        _summary(0.28, 0.31, {"env": 0.0, "subgoal": 0.0, "progress": 0.0, "micro_progress": 0.0, "smoothness": 0.0, "final": 1.0}, warm_start=True),
     )
 
     output_path = tmp_path / "report.md"
@@ -241,10 +125,9 @@ def test_report_script_generates_markdown_and_csv(tmp_path):
         [
             sys.executable,
             str(Path(__file__).resolve().parents[1] / "examples" / "generate_lunarlander_report.py"),
-            str(run_terminal_only),
-            str(run_terminal_smooth),
-            str(run_terminal_sub_prog),
-            str(run_full),
+            str(run_env),
+            str(run_binary),
+            str(run_warm),
             "--output",
             str(output_path),
         ],
@@ -254,33 +137,21 @@ def test_report_script_generates_markdown_and_csv(tmp_path):
     report = output_path.read_text(encoding="utf-8")
     csv_path = output_path.with_suffix(".csv")
     assert csv_path.exists()
-
-    assert "## Executive Summary" in report
-    assert "## Main Ablation Comparison" in report
-    assert "## Phase and Curriculum" in report
-    assert "## Reward Composition" in report
-    assert "## Interpretation" in report
-    assert "## Artifact Appendix" in report
-    assert "phase-local shaping" in report
-    assert "misalignment warning" in report
-    assert "Any run with nonzero APPROACH usage: `False`" in report
-    assert "Any run with nonzero micro-progress usage: `False`" in report
-    assert "`full` trails `terminal_sub_prog` on final train success" in report
-    assert "`full` trails `terminal_sub_prog` on final validation success" in report
-    assert "train APPROACH=0.0000, val APPROACH=0.0000" in report
-    assert "micro-progress total=0.0000/0.0000" in report
-    assert "terminal_only" in report
-    assert "n/a" in report
+    assert "## Overview" in report
+    assert "## Summary Table" in report
+    assert "binary_warmstart" in report
+    assert "Binary warm-start vs scratch final validation success" in report
+    assert "Best run by post-training checkpoint eval success" in report
+    assert "Post-Train Eval Success" in report
+    assert "/tmp/good_checkpoint/lunarlander_policy.pt" in report
 
     with csv_path.open("r", encoding="utf-8", newline="") as file_obj:
         rows = list(csv.DictReader(file_obj))
-
-    assert len(rows) == 4
     rows_by_run = {row["run"]: row for row in rows}
-    assert rows_by_run["terminal_only"]["final_train_success_rate"] == ""
-    assert rows_by_run["terminal_only"]["final_train_phase_counts_approach"] == ""
-    assert rows_by_run["terminal_only"]["final_val_reward_shares_final"] == "1.0"
-    assert rows_by_run["full"]["final_train_phase_counts_approach"] == "0.0"
-    assert rows_by_run["full"]["final_train_micro_progress_counts_enter_x_corridor_050"] == "0.0"
-    assert rows_by_run["full"]["final_train_reward_shares_micro_progress"] == "0.0"
-    assert rows_by_run["terminal_smooth"]["final_reward_hacking_warning"] == "1.0"
+    assert rows_by_run["env_usual"]["reward_family"] == "env_usual"
+    assert rows_by_run["env_usual"]["final_train_reward_shares_env"] == "1.0"
+    assert rows_by_run["env_usual"]["post_train_eval_checkpoint_step"] == "149"
+    assert rows_by_run["env_usual"]["post_train_eval_success_rate"] == "0.23"
+    assert rows_by_run["binary_scratch"]["warm_start"] == "False"
+    assert rows_by_run["binary_warmstart"]["warm_start"] == "True"
+    assert rows_by_run["binary_warmstart"]["warm_start_source"] == "/tmp/good_checkpoint/lunarlander_policy.pt"
